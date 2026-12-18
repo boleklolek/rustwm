@@ -792,6 +792,11 @@ fn main() -> io::Result<()> {
                                     // Ctrl+Alt+Backspace cierra la sesión limpiamente
                                     RUNNING.store(false, Ordering::SeqCst);
                                 }
+                                15 if pressed && alt_down => {
+                                    // Alt+Tab cicla foco entre ventanas del workspace activo
+                                    wm.cycle_focus();
+                                    add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                                }
                                 2..=5 if pressed && alt_down => {
                                     let ws = (keycode - 2) as usize;
                                     if shift_down
@@ -911,26 +916,35 @@ fn main() -> io::Result<()> {
                 }
                 last_clock = current_clock_hhmm();
                 let theme = script_runtime.theme();
-                render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
 
-                let locked_bo = gpu_renderer
-                    .as_mut()
-                    .and_then(|gpu| gpu.present_and_lock_bo(&fb));
-                if let Some(drm) = drm_output.as_mut() {
-                    if let Some((handle, stride)) = locked_bo {
-                        if drm
-                            .present_gbm_bo(handle, stride, Some((cursor_x, cursor_y)))
-                            .is_err()
-                        {
+                if let Some(ref mut gpu) = gpu_renderer {
+                    let locked_bo = gpu.render_scene(&wm, &clients, &theme, &last_clock, &mut fb);
+                    if let Some(drm) = drm_output.as_mut() {
+                        let ok = locked_bo.is_some_and(|(handle, stride)| {
+                            drm.present_gbm_bo(handle, stride, Some((cursor_x, cursor_y)))
+                                .is_ok()
+                        });
+                        if !ok {
+                            render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
                             drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
                         }
                     } else {
-                        drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
+                        render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
+                        if let Err(err) = fb.write_ppm(&ppm_path) {
+                            eprintln!("[!] Error escribiendo PPM: {err}");
+                        } else if !quiet {
+                            println!("    [ppm] Frame exportado a {:?}", ppm_path);
+                        }
                     }
-                } else if let Err(err) = fb.write_ppm(&ppm_path) {
-                    eprintln!("[!] Error escribiendo PPM: {err}");
-                } else if !quiet {
-                    println!("    [ppm] Frame exportado a {:?}", ppm_path);
+                } else {
+                    render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
+                    if let Some(drm) = drm_output.as_mut() {
+                        drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
+                    } else if let Err(err) = fb.write_ppm(&ppm_path) {
+                        eprintln!("[!] Error escribiendo PPM: {err}");
+                    } else if !quiet {
+                        println!("    [ppm] Frame exportado a {:?}", ppm_path);
+                    }
                 }
             } else if let Some(drm) = drm_output.as_mut() {
                 if !drm.move_cursor(cursor_x, cursor_y) {

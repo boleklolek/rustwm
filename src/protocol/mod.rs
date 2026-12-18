@@ -5,6 +5,7 @@
 //! `xdg_wm_base`, `xdg_surface` y `xdg_toplevel`.
 
 pub mod data_device;
+pub mod dmabuf;
 pub mod output;
 pub mod seat;
 pub mod shm;
@@ -18,6 +19,13 @@ use std::os::unix::net::UnixStream;
 
 use crate::wire::{WaylandMessage, decode_wl_string, encode_wl_string, send_msg};
 use crate::wm::{WindowManager, WindowState};
+use dmabuf::{
+    DmabufBuffer, DmabufParams, ZWP_LINUX_BUFFER_PARAMS_V1_ADD_OPCODE,
+    ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED_OPCODE, ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_OPCODE,
+    ZWP_LINUX_BUFFER_PARAMS_V1_DESTROY_OPCODE, ZWP_LINUX_DMABUF_V1_CREATE_PARAMS_OPCODE,
+    ZWP_LINUX_DMABUF_V1_DESTROY_OPCODE, send_dmabuf_formats, send_dmabuf_params_created,
+    send_dmabuf_params_failed,
+};
 use data_device::{
     DataDeviceAction, WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE_OPCODE,
     WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE_OPCODE, handle_data_device, handle_data_offer,
@@ -92,6 +100,9 @@ pub enum ObjectKind {
     XdgPopup,
     DecorationManager,
     ToplevelDecoration,
+    LinuxDmabuf,
+    DmabufParams,
+    DmabufBuffer,
 }
 
 /// Estado por cliente conectado al compositor.
@@ -102,6 +113,8 @@ pub struct ClientState {
     pub pending_fds: VecDeque<OwnedFd>,
     pub recv_pending: Vec<u8>,
     pub shm: ShmState,
+    pub dmabuf_params: HashMap<u32, DmabufParams>,
+    pub dmabuf_buffers: HashMap<u32, DmabufBuffer>,
     pub surfaces: SurfaceStore,
     pub xdg: XdgState,
     pub pointer_ids: Vec<u32>,
@@ -131,6 +144,8 @@ impl ClientState {
             pending_fds: VecDeque::new(),
             recv_pending: Vec::new(),
             shm: ShmState::default(),
+            dmabuf_params: HashMap::new(),
+            dmabuf_buffers: HashMap::new(),
             surfaces: SurfaceStore::default(),
             xdg: XdgState::default(),
             pointer_ids: Vec::new(),
@@ -272,6 +287,15 @@ impl ClientState {
             }
             ObjectKind::DecorationManager => self.handle_decoration_manager(stream, msg),
             ObjectKind::ToplevelDecoration => self.handle_toplevel_decoration(stream, msg),
+            ObjectKind::LinuxDmabuf => self.handle_linux_dmabuf(msg),
+            ObjectKind::DmabufParams => self.handle_dmabuf_params(stream, msg),
+            ObjectKind::DmabufBuffer => {
+                if msg.opcode == WL_BUFFER_DESTROY_OPCODE {
+                    self.dmabuf_buffers.remove(&msg.object_id);
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -300,6 +324,7 @@ impl ClientState {
                     1,
                 )?;
                 announce_global(stream, new_registry_id, 8, "wl_subcompositor", 1)?;
+                announce_global(stream, new_registry_id, 9, "zwp_linux_dmabuf_v1", 3)?;
             }
             _ => {}
         }
@@ -332,6 +357,7 @@ impl ClientState {
             "wl_data_device_manager" => ObjectKind::DataDeviceManager,
             "zxdg_decoration_manager_v1" => ObjectKind::DecorationManager,
             "wl_subcompositor" => ObjectKind::Subcompositor,
+            "zwp_linux_dmabuf_v1" => ObjectKind::LinuxDmabuf,
             _ => return Ok(()),
         };
 
@@ -348,6 +374,9 @@ impl ClientState {
             }
             ObjectKind::Output => {
                 send_output_info(stream, new_id, 1024, 768, 60_000, "HEADLESS-1")?;
+            }
+            ObjectKind::LinuxDmabuf => {
+                send_dmabuf_formats(stream, new_id)?;
             }
             _ => {}
         }
@@ -454,9 +483,17 @@ impl ClientState {
             }
             WL_SURFACE_COMMIT_OPCODE => {
                 let (buffer_id, released_buffer, callbacks) = self.surfaces.commit(msg.object_id);
-                let dims = buffer_id
-                    .and_then(|bid| self.shm.buffers.get(&bid))
-                    .map(|b| (b.width, b.height));
+                let dims = buffer_id.and_then(|bid| {
+                    self.shm
+                        .buffers
+                        .get(&bid)
+                        .map(|b| (b.width, b.height))
+                        .or_else(|| {
+                            self.dmabuf_buffers
+                                .get(&bid)
+                                .map(|b| (b.width as u32, b.height as u32))
+                        })
+                });
 
                 wm.attach_buffer(self.client_id, msg.object_id, buffer_id);
                 wm.commit_surface(
@@ -583,6 +620,96 @@ impl ClientState {
                 let dev_id = read_u32(&msg.payload, 0)?;
                 self.objects.insert(dev_id, ObjectKind::DataDevice);
                 self.data_device_ids.push(dev_id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_linux_dmabuf(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            ZWP_LINUX_DMABUF_V1_DESTROY_OPCODE => {
+                self.objects.remove(&msg.object_id);
+            }
+            ZWP_LINUX_DMABUF_V1_CREATE_PARAMS_OPCODE if msg.payload.len() >= 4 => {
+                let params_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(params_id, ObjectKind::DmabufParams);
+                self.dmabuf_params.insert(params_id, DmabufParams::default());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_dmabuf_params(
+        &mut self,
+        stream: &UnixStream,
+        msg: &WaylandMessage,
+    ) -> io::Result<()> {
+        match msg.opcode {
+            ZWP_LINUX_BUFFER_PARAMS_V1_DESTROY_OPCODE => {
+                self.dmabuf_params.remove(&msg.object_id);
+                self.objects.remove(&msg.object_id);
+            }
+            ZWP_LINUX_BUFFER_PARAMS_V1_ADD_OPCODE if msg.payload.len() >= 20 => {
+                let plane_idx = read_u32(&msg.payload, 0)?;
+                let offset = read_i32(&msg.payload, 4)?;
+                let stride = read_i32(&msg.payload, 8)?;
+                if let Some(fd) = self.pending_fds.pop_front()
+                    && plane_idx == 0
+                    && let Some(p) = self.dmabuf_params.get_mut(&msg.object_id)
+                {
+                    p.fd = Some(fd);
+                    p.offset = offset;
+                    p.stride = stride;
+                }
+            }
+            ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_OPCODE if msg.payload.len() >= 16 => {
+                let width = read_i32(&msg.payload, 0)?;
+                let height = read_i32(&msg.payload, 4)?;
+                let format = read_u32(&msg.payload, 8)?;
+                if let Some(mut params) = self.dmabuf_params.remove(&msg.object_id)
+                    && let Some(fd) = params.fd.take()
+                {
+                    let buf_id = self.alloc_server_id();
+                    self.objects.insert(buf_id, ObjectKind::DmabufBuffer);
+                    self.dmabuf_buffers.insert(
+                        buf_id,
+                        DmabufBuffer {
+                            fd,
+                            width,
+                            height,
+                            offset: params.offset,
+                            stride: params.stride,
+                            format,
+                        },
+                    );
+                    send_dmabuf_params_created(stream, msg.object_id, buf_id)?;
+                } else {
+                    send_dmabuf_params_failed(stream, msg.object_id)?;
+                }
+            }
+            ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED_OPCODE if msg.payload.len() >= 20 => {
+                let buf_id = read_u32(&msg.payload, 0)?;
+                let width = read_i32(&msg.payload, 4)?;
+                let height = read_i32(&msg.payload, 8)?;
+                let format = read_u32(&msg.payload, 12)?;
+                if let Some(mut params) = self.dmabuf_params.remove(&msg.object_id)
+                    && let Some(fd) = params.fd.take()
+                {
+                    self.objects.insert(buf_id, ObjectKind::DmabufBuffer);
+                    self.dmabuf_buffers.insert(
+                        buf_id,
+                        DmabufBuffer {
+                            fd,
+                            width,
+                            height,
+                            offset: params.offset,
+                            stride: params.stride,
+                            format,
+                        },
+                    );
+                }
             }
             _ => {}
         }
@@ -1254,5 +1381,72 @@ mod tests {
         assert_eq!(i32::from_ne_bytes(ev.payload[4..8].try_into().unwrap()), 44);
         assert_eq!(i32::from_ne_bytes(ev.payload[8..12].try_into().unwrap()), 180);
         assert_eq!(i32::from_ne_bytes(ev.payload[12..16].try_into().unwrap()), 90);
+    }
+
+    #[test]
+    fn dmabuf_create_params_and_create_immed_registers_buffer() {
+        let (server_sock, _client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let (pipe_r, pipe_w) = UnixStream::pair().expect("fd pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        state.objects.insert(50, ObjectKind::LinuxDmabuf);
+
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    50,
+                    ZWP_LINUX_DMABUF_V1_CREATE_PARAMS_OPCODE,
+                    &51u32.to_ne_bytes(),
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(state.objects.get(&51), Some(&ObjectKind::DmabufParams));
+
+        state.push_fds(vec![pipe_w.into()]);
+        let mut add_p = Vec::new();
+        add_p.extend_from_slice(&0u32.to_ne_bytes()); // plane_idx
+        add_p.extend_from_slice(&0i32.to_ne_bytes()); // offset
+        add_p.extend_from_slice(&1024i32.to_ne_bytes()); // stride
+        add_p.extend_from_slice(&0u32.to_ne_bytes()); // mod_hi
+        add_p.extend_from_slice(&0u32.to_ne_bytes()); // mod_lo
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    51,
+                    ZWP_LINUX_BUFFER_PARAMS_V1_ADD_OPCODE,
+                    &add_p,
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        drop(pipe_r);
+
+        let mut immed = Vec::new();
+        immed.extend_from_slice(&52u32.to_ne_bytes()); // buffer_id
+        immed.extend_from_slice(&256i32.to_ne_bytes()); // width
+        immed.extend_from_slice(&128i32.to_ne_bytes()); // height
+        immed.extend_from_slice(&0x3432_5258u32.to_ne_bytes()); // XRGB8888
+        immed.extend_from_slice(&0u32.to_ne_bytes()); // flags
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    51,
+                    ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED_OPCODE,
+                    &immed,
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        assert_eq!(state.objects.get(&52), Some(&ObjectKind::DmabufBuffer));
+        let buf = state.dmabuf_buffers.get(&52).unwrap();
+        assert_eq!((buf.width, buf.height, buf.stride), (256, 128, 1024));
     }
 }

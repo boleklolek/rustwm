@@ -9,7 +9,7 @@ pub mod layout;
 use crate::script_bridge::WmEvent;
 pub use layout::WORKSPACE_COUNT;
 use layout::{
-    BORDER_WIDTH, CLOCK_MIN_W, MENU_H, MENU_W, MENU_X, START_BTN_W, START_BTN_X,
+    BORDER_WIDTH, CLOCK_MIN_W, MENU_H, MENU_W, MENU_X, START_BTN_W, START_BTN_X, SYS_MON_W,
     TASKBAR_BTN_H, TASKBAR_BTN_Y_OFF, TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W,
     TITLEBAR_HEIGHT, WIN_BTN_SIZE, WS_BTN_GAP, WS_BTN_W, maximized_window_rect,
     taskbar_items_start_x, titlebar_buttons_x, workspace_switcher_width, workspace_switcher_x,
@@ -190,6 +190,24 @@ impl WindowManager {
         self.pending_events.push(WmEvent::WindowFocused {
             id: self.focused_window,
         });
+    }
+
+    /// Cicla el foco entre las ventanas visibles del workspace activo (`Alt+Tab`).
+    pub fn cycle_focus(&mut self) {
+        let next_id = self
+            .windows
+            .iter()
+            .find(|w| {
+                w.workspace == self.active_workspace
+                    && w.state != WindowState::Minimized
+                    && Some(w.id) != self.focused_window
+            })
+            .map(|w| w.id);
+        if let Some(id) = next_id {
+            self.apply_action(WmAction::Focus(id));
+            self.pending_events
+                .push(WmEvent::WindowFocused { id: Some(id) });
+        }
     }
 
     pub fn remove_by_toplevel(&mut self, client_id: u64, toplevel_id: u32) {
@@ -440,7 +458,7 @@ impl WindowManager {
                 return None;
             }
             let mut item_x = taskbar_items_start_x();
-            let max_x = ws_x0 - 6;
+            let max_x = ws_x0 - SYS_MON_W - 10;
             for win in &self.windows {
                 if win.workspace != self.active_workspace {
                     continue;
@@ -756,5 +774,18 @@ mod tests {
                 edges: RESIZE_TOP
             })
         );
+    }
+
+    #[test]
+    fn alt_tab_cycles_focus_in_active_workspace() {
+        let mut wm = WindowManager::default();
+        let w1 = wm.create_window(1, 10, 15, 20);
+        let w2 = wm.create_window(2, 11, 16, 21);
+        assert_eq!(wm.focused_window, Some(w2));
+
+        wm.cycle_focus();
+        assert_eq!(wm.focused_window, Some(w1));
+        wm.cycle_focus();
+        assert_eq!(wm.focused_window, Some(w2));
     }
 }

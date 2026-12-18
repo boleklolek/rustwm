@@ -2,13 +2,80 @@
 //!
 //! Muestra botón de inicio, lista de ventanas activas/minimizadas y reloj.
 
+use std::sync::Mutex;
+
 use crate::backend::ppm::{Framebuffer, draw_text_5x7};
 use crate::wm::WindowManager;
 use crate::wm::layout::{
-    CLOCK_MIN_W, MENU_H, MENU_W, MENU_X, START_BTN_W, START_BTN_X, TASKBAR_BTN_H,
+    CLOCK_MIN_W, MENU_H, MENU_W, MENU_X, START_BTN_W, START_BTN_X, SYS_MON_W, TASKBAR_BTN_H,
     TASKBAR_BTN_Y_OFF, TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W, WORKSPACE_COUNT,
     WS_BTN_GAP, WS_BTN_W, taskbar_items_start_x, workspace_switcher_x,
 };
+
+static LAST_CPU_SAMPLE: Mutex<(u64, u64, u8)> = Mutex::new((0, 0, 0));
+
+/// Lee el porcentaje aproximado de uso de CPU (`/proc/stat`) y RAM (`/proc/meminfo`).
+pub fn sample_cpu_ram_percent() -> (u8, u8) {
+    let cpu_pct = if let Ok(stat) = std::fs::read_to_string("/proc/stat")
+        && let Some(line) = stat.lines().next()
+    {
+        let vals: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        if vals.len() >= 4 {
+            let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+            let total: u64 = vals.iter().sum();
+            let mut guard = LAST_CPU_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+            let dt = total.saturating_sub(guard.0);
+            let di = idle.saturating_sub(guard.1);
+            let pct = if dt > 0 {
+                ((dt.saturating_sub(di) * 100) / dt).min(100) as u8
+            } else {
+                guard.2
+            };
+            *guard = (total, idle, pct);
+            pct
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let ram_pct = if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
+        let mut total_kb = 0u64;
+        let mut avail_kb = 0u64;
+        for line in mem.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            }
+            if total_kb > 0 && avail_kb > 0 {
+                break;
+            }
+        }
+        if total_kb > 0 {
+            (((total_kb.saturating_sub(avail_kb)) * 100) / total_kb).min(100) as u8
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    (cpu_pct, ram_pct)
+}
 
 #[repr(C)]
 struct LibcTm {
@@ -144,9 +211,19 @@ pub fn render_taskbar(fb: &mut Framebuffer, wm: &WindowManager, clock_text: &str
         draw_text_5x7(fb, bx + 6, y + 11, &label, 0xFF10_1010);
     }
 
-    // Lista de ventanas del workspace activo entre el botón Menu y los workspaces
+    // Monitor compacto de CPU / RAM a la izquierda del selector de workspaces
+    let mon_x = ws_x0 - SYS_MON_W - 6;
+    if mon_x > taskbar_items_start_x() {
+        let (cpu_pct, ram_pct) = sample_cpu_ram_percent();
+        fb.fill_rect(mon_x, y + TASKBAR_BTN_Y_OFF, SYS_MON_W, TASKBAR_BTN_H, 0xFFB0_B0B0);
+        fb.draw_bevel_rect(mon_x, y + TASKBAR_BTN_Y_OFF, SYS_MON_W, TASKBAR_BTN_H, false);
+        let mon_text = format!("C:{:>2}% R:{:>2}%", cpu_pct.min(99), ram_pct.min(99));
+        draw_text_5x7(fb, mon_x + 5, y + 11, &mon_text, 0xFF10_1010);
+    }
+
+    // Lista de ventanas del workspace activo entre el botón Menu y los monitores
     let mut item_x = taskbar_items_start_x();
-    let max_x = ws_x0 - 6;
+    let max_x = mon_x - 4;
 
     for win in &wm.windows {
         if win.workspace != wm.active_workspace {

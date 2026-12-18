@@ -3,6 +3,7 @@
 //! Mantiene la política de cero crates externos: enlaza en tiempo de ejecución con
 //! `libgbm.so.1`, `libEGL.so.1` y `libGLESv2.so.2` del sistema.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -10,7 +11,14 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr;
 
-use crate::backend::ppm::Framebuffer;
+use crate::backend::ppm::{Framebuffer, ThemeConfig};
+use crate::panel::render_taskbar;
+use crate::protocol::ClientState;
+use crate::wm::layout::{
+    BORDER_WIDTH, TASKBAR_HEIGHT, TITLEBAR_HEIGHT, WIN_BTN_SIZE, maximized_window_rect,
+    titlebar_buttons_x,
+};
+use crate::wm::{WindowManager, WindowState};
 
 const RTLD_NOW: i32 = 2;
 
@@ -51,6 +59,14 @@ const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_TRIANGLE_STRIP: u32 = 0x0005;
 const GL_FLOAT: u32 = 0x1406;
 const GL_FALSE: u8 = 0;
+const GL_BLEND: u32 = 0x0BE2;
+const GL_SRC_ALPHA: u32 = 0x0302;
+const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
+const EGL_LINUX_DRM_FOURCC_EXT: i32 = 0x3271;
+const EGL_DMA_BUF_PLANE0_FD_EXT: i32 = 0x3272;
+const EGL_DMA_BUF_PLANE0_OFFSET_EXT: i32 = 0x3273;
+const EGL_DMA_BUF_PLANE0_PITCH_EXT: i32 = 0x3274;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -132,6 +148,14 @@ type FnGlTexParameteri = unsafe extern "C" fn(u32, u32, i32);
 type FnGlTexImage2D =
     unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
 type FnGlUniform1i = unsafe extern "C" fn(i32, i32);
+type FnGlUniform4f = unsafe extern "C" fn(i32, f32, f32, f32, f32);
+type FnGlEnable = unsafe extern "C" fn(u32);
+type FnGlBlendFunc = unsafe extern "C" fn(u32, u32);
+type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type FnEglCreateImageKhr =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, *const i32) -> *mut c_void;
+type FnEglDestroyImageKhr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+type FnGlEglImageTargetTexture2dOes = unsafe extern "C" fn(u32, *mut c_void);
 type FnGlDrawArrays = unsafe extern "C" fn(u32, i32, i32);
 type FnGlReadPixels = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
 type FnGlGenFramebuffers = unsafe extern "C" fn(i32, *mut c_uint);
@@ -153,7 +177,9 @@ pub struct GpuRenderer {
     egl_context: *mut c_void,
     egl_surface: *mut c_void,
     program: u32,
+    solid_program: u32,
     texture: u32,
+    window_textures: HashMap<(u64, u32), u32>,
     fbo: u32,
     fbo_tex: u32,
     width: u32,
@@ -169,6 +195,9 @@ pub struct GpuRenderer {
     fn_egl_make_current: FnEglMakeCurrent,
     fn_egl_swap_buffers: FnEglSwapBuffers,
     fn_egl_terminate: FnEglTerminate,
+    fn_egl_create_image: Option<FnEglCreateImageKhr>,
+    fn_egl_destroy_image: Option<FnEglDestroyImageKhr>,
+    fn_gl_egl_image_target_tex: Option<FnGlEglImageTargetTexture2dOes>,
     fn_gl_viewport: FnGlViewport,
     fn_gl_clear_color: FnGlClearColor,
     fn_gl_clear: FnGlClear,
@@ -176,7 +205,9 @@ pub struct GpuRenderer {
     fn_gl_delete_program: FnGlDeleteProgram,
     fn_gl_active_texture: FnGlActiveTexture,
     fn_gl_bind_texture: FnGlBindTexture,
+    fn_gl_tex_parameteri: FnGlTexParameteri,
     fn_gl_tex_image_2d: FnGlTexImage2D,
+    fn_gl_gen_textures: FnGlGenTextures,
     fn_gl_delete_textures: FnGlDeleteTextures,
     fn_gl_delete_framebuffers: FnGlDeleteFramebuffers,
     fn_gl_bind_framebuffer: FnGlBindFramebuffer,
@@ -184,9 +215,16 @@ pub struct GpuRenderer {
     fn_gl_read_pixels: FnGlReadPixels,
     pos_loc: i32,
     tex_uniform: i32,
+    tex_rect_uniform: i32,
+    solid_pos_loc: i32,
+    solid_rect_uniform: i32,
+    solid_color_uniform: i32,
     fn_gl_enable_vertex_attrib_array: FnGlEnableVertexAttribArray,
     fn_gl_vertex_attrib_pointer: FnGlVertexAttribPointer,
     fn_gl_uniform_1i: FnGlUniform1i,
+    fn_gl_uniform_4f: FnGlUniform4f,
+    fn_gl_enable: FnGlEnable,
+    fn_gl_blend_func: FnGlBlendFunc,
 }
 
 impl GpuRenderer {
@@ -301,6 +339,26 @@ impl GpuRenderer {
                 load_sym(lib_gles, b"glTexParameteri\0")?;
             let fn_gl_tex_image_2d: FnGlTexImage2D = load_sym(lib_gles, b"glTexImage2D\0")?;
             let fn_gl_uniform_1i: FnGlUniform1i = load_sym(lib_gles, b"glUniform1i\0")?;
+            let fn_gl_uniform_4f: FnGlUniform4f = load_sym(lib_gles, b"glUniform4f\0")?;
+            let fn_gl_enable: FnGlEnable = load_sym(lib_gles, b"glEnable\0")?;
+            let fn_gl_blend_func: FnGlBlendFunc = load_sym(lib_gles, b"glBlendFunc\0")?;
+            let fn_egl_get_proc_address: Option<FnEglGetProcAddress> =
+                load_sym(lib_egl, b"eglGetProcAddress\0").ok();
+            let fn_egl_create_image: Option<FnEglCreateImageKhr> =
+                fn_egl_get_proc_address.and_then(|gpa| {
+                    let p = gpa(c"eglCreateImageKHR".as_ptr());
+                    (!p.is_null()).then(|| std::mem::transmute_copy(&p))
+                });
+            let fn_egl_destroy_image: Option<FnEglDestroyImageKhr> =
+                fn_egl_get_proc_address.and_then(|gpa| {
+                    let p = gpa(c"eglDestroyImageKHR".as_ptr());
+                    (!p.is_null()).then(|| std::mem::transmute_copy(&p))
+                });
+            let fn_gl_egl_image_target_tex: Option<FnGlEglImageTargetTexture2dOes> =
+                fn_egl_get_proc_address.and_then(|gpa| {
+                    let p = gpa(c"glEGLImageTargetTexture2DOES".as_ptr());
+                    (!p.is_null()).then(|| std::mem::transmute_copy(&p))
+                });
             let fn_gl_draw_arrays: FnGlDrawArrays = load_sym(lib_gles, b"glDrawArrays\0")?;
             let fn_gl_read_pixels: FnGlReadPixels = load_sym(lib_gles, b"glReadPixels\0")?;
             let fn_gl_gen_framebuffers: FnGlGenFramebuffers =
@@ -446,11 +504,15 @@ impl GpuRenderer {
             }
 
             let vs_src = CString::new(
-                "attribute vec2 a_pos;\nvarying vec2 v_uv;\nvoid main() {\n  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);\n  gl_Position = vec4(a_pos, 0.0, 1.0);\n}\n",
+                "attribute vec2 a_pos;\nuniform vec4 u_rect;\nvarying vec2 v_uv;\nvoid main() {\n  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);\n  vec2 p = a_pos * u_rect.zw + u_rect.xy;\n  gl_Position = vec4(p, 0.0, 1.0);\n}\n",
             )
             .unwrap();
             let fs_src = CString::new(
                 "precision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_tex;\nvoid main() {\n  vec4 c = texture2D(u_tex, v_uv);\n  gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n}\n",
+            )
+            .unwrap();
+            let solid_fs_src = CString::new(
+                "precision mediump float;\nuniform vec4 u_color;\nvoid main() {\n  gl_FragColor = u_color;\n}\n",
             )
             .unwrap();
 
@@ -468,20 +530,26 @@ impl GpuRenderer {
                 Ok(sh)
             };
 
-            let vs = compile(GL_VERTEX_SHADER, &vs_src)?;
-            let fs = compile(GL_FRAGMENT_SHADER, &fs_src)?;
-            let program = fn_gl_create_program();
-            fn_gl_attach_shader(program, vs);
-            fn_gl_attach_shader(program, fs);
-            fn_gl_link_program(program);
-            fn_gl_delete_shader(vs);
-            fn_gl_delete_shader(fs);
-            let mut linked = 0i32;
-            fn_gl_get_programiv(program, GL_LINK_STATUS, &mut linked);
-            if linked == 0 {
-                fn_gl_delete_program(program);
-                return Err(io::Error::other("fallo linkeando programa GLES2"));
-            }
+            let link_prog = |v_src: &CStr, f_src: &CStr| -> io::Result<u32> {
+                let vs = compile(GL_VERTEX_SHADER, v_src)?;
+                let fs = compile(GL_FRAGMENT_SHADER, f_src)?;
+                let prog = fn_gl_create_program();
+                fn_gl_attach_shader(prog, vs);
+                fn_gl_attach_shader(prog, fs);
+                fn_gl_link_program(prog);
+                fn_gl_delete_shader(vs);
+                fn_gl_delete_shader(fs);
+                let mut linked = 0i32;
+                fn_gl_get_programiv(prog, GL_LINK_STATUS, &mut linked);
+                if linked == 0 {
+                    fn_gl_delete_program(prog);
+                    return Err(io::Error::other("fallo linkeando programa GLES2"));
+                }
+                Ok(prog)
+            };
+
+            let program = link_prog(&vs_src, &fs_src)?;
+            let solid_program = link_prog(&vs_src, &solid_fs_src)?;
 
             let mut fbo: c_uint = 0;
             let mut fbo_tex: c_uint = 0;
@@ -520,6 +588,10 @@ impl GpuRenderer {
 
             let pos_loc = fn_gl_get_attrib_location(program, c"a_pos".as_ptr());
             let tex_uniform = fn_gl_get_uniform_location(program, c"u_tex".as_ptr());
+            let tex_rect_uniform = fn_gl_get_uniform_location(program, c"u_rect".as_ptr());
+            let solid_pos_loc = fn_gl_get_attrib_location(solid_program, c"a_pos".as_ptr());
+            let solid_rect_uniform = fn_gl_get_uniform_location(solid_program, c"u_rect".as_ptr());
+            let solid_color_uniform = fn_gl_get_uniform_location(solid_program, c"u_color".as_ptr());
 
             Ok(Self {
                 lib_gbm,
@@ -534,7 +606,9 @@ impl GpuRenderer {
                 egl_context,
                 egl_surface,
                 program,
+                solid_program,
                 texture,
+                window_textures: HashMap::new(),
                 fbo,
                 fbo_tex,
                 width,
@@ -550,6 +624,9 @@ impl GpuRenderer {
                 fn_egl_make_current,
                 fn_egl_swap_buffers,
                 fn_egl_terminate,
+                fn_egl_create_image,
+                fn_egl_destroy_image,
+                fn_gl_egl_image_target_tex,
                 fn_gl_viewport,
                 fn_gl_clear_color,
                 fn_gl_clear,
@@ -557,7 +634,9 @@ impl GpuRenderer {
                 fn_gl_delete_program,
                 fn_gl_active_texture,
                 fn_gl_bind_texture,
+                fn_gl_tex_parameteri,
                 fn_gl_tex_image_2d,
+                fn_gl_gen_textures,
                 fn_gl_delete_textures,
                 fn_gl_delete_framebuffers,
                 fn_gl_bind_framebuffer,
@@ -565,14 +644,22 @@ impl GpuRenderer {
                 fn_gl_read_pixels,
                 pos_loc,
                 tex_uniform,
+                tex_rect_uniform,
+                solid_pos_loc,
+                solid_rect_uniform,
+                solid_color_uniform,
                 fn_gl_enable_vertex_attrib_array,
                 fn_gl_vertex_attrib_pointer,
                 fn_gl_uniform_1i,
+                fn_gl_uniform_4f,
+                fn_gl_enable,
+                fn_gl_blend_func,
             })
         }
     }
 
     /// Sube el framebuffer compuesto a textura GPU y dibuja el quad a pantalla completa con GLES2.
+    #[allow(dead_code)]
     pub fn present_framebuffer(&self, fb: &Framebuffer) {
         const QUAD: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
         // SAFETY: contexto EGL actual en este hilo y punteros válidos durante la llamada.
@@ -598,6 +685,9 @@ impl GpuRenderer {
             if self.tex_uniform >= 0 {
                 (self.fn_gl_uniform_1i)(self.tex_uniform, 0);
             }
+            if self.tex_rect_uniform >= 0 {
+                (self.fn_gl_uniform_4f)(self.tex_rect_uniform, 0.0, 0.0, 1.0, 1.0);
+            }
             if self.pos_loc >= 0 {
                 let loc = self.pos_loc as u32;
                 (self.fn_gl_enable_vertex_attrib_array)(loc);
@@ -619,6 +709,7 @@ impl GpuRenderer {
 
     /// Sube el framebuffer compuesto a textura GPU, dibuja con GLES2 y bloquea el BO frontal GBM.
     /// Retorna `Some((gem_handle, stride))` cuando hay `gbm_surface` para scanout DRM.
+    #[allow(dead_code)]
     pub fn present_and_lock_bo(&mut self, fb: &Framebuffer) -> Option<(u32, u32)> {
         self.present_framebuffer(fb);
         if self.gbm_surface.is_null() {
@@ -626,6 +717,300 @@ impl GpuRenderer {
         }
         // SAFETY: `self.gbm_surface` es válido y `eglSwapBuffers` ya terminó en `present_framebuffer`.
         unsafe {
+            if !self.prev_bo.is_null() {
+                (self.fn_gbm_surface_release_buffer)(self.gbm_surface, self.prev_bo);
+                self.prev_bo = ptr::null_mut();
+            }
+            self.prev_bo = self.curr_bo;
+            let bo = (self.fn_gbm_surface_lock_front_buffer)(self.gbm_surface);
+            if bo.is_null() {
+                self.curr_bo = ptr::null_mut();
+                return None;
+            }
+            self.curr_bo = bo;
+            let handle = (self.fn_gbm_bo_get_handle)(bo) as u32;
+            let stride = (self.fn_gbm_bo_get_stride)(bo);
+            Some((handle, stride))
+        }
+    }
+
+    fn rect_to_ndc(&self, x: i32, y: i32, w: i32, h: i32) -> (f32, f32, f32, f32) {
+        let fw = self.width.max(1) as f32;
+        let fh = self.height.max(1) as f32;
+        let hw = (w as f32) / fw;
+        let hh = (h as f32) / fh;
+        let cx = ((x as f32) / fw) * 2.0 - 1.0 + hw;
+        let cy = 1.0 - ((y as f32) / fh) * 2.0 - hh;
+        (cx, cy, hw, hh)
+    }
+
+    fn draw_rect_solid(&self, x: i32, y: i32, w: i32, h: i32, argb: u32) {
+        const QUAD: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let (cx, cy, hw, hh) = self.rect_to_ndc(x, y, w, h);
+        let r = ((argb >> 16) & 0xFF) as f32 / 255.0;
+        let g = ((argb >> 8) & 0xFF) as f32 / 255.0;
+        let b = (argb & 0xFF) as f32 / 255.0;
+        unsafe {
+            (self.fn_gl_use_program)(self.solid_program);
+            if self.solid_rect_uniform >= 0 {
+                (self.fn_gl_uniform_4f)(self.solid_rect_uniform, cx, cy, hw, hh);
+            }
+            if self.solid_color_uniform >= 0 {
+                (self.fn_gl_uniform_4f)(self.solid_color_uniform, r, g, b, 1.0);
+            }
+            if self.solid_pos_loc >= 0 {
+                let loc = self.solid_pos_loc as u32;
+                (self.fn_gl_enable_vertex_attrib_array)(loc);
+                (self.fn_gl_vertex_attrib_pointer)(
+                    loc,
+                    2,
+                    GL_FLOAT,
+                    GL_FALSE,
+                    0,
+                    QUAD.as_ptr().cast::<c_void>(),
+                );
+            }
+            (self.fn_gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+        }
+    }
+
+    fn draw_rect_tex(&self, tex_id: u32, x: i32, y: i32, w: i32, h: i32) {
+        const QUAD: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let (cx, cy, hw, hh) = self.rect_to_ndc(x, y, w, h);
+        unsafe {
+            (self.fn_gl_use_program)(self.program);
+            (self.fn_gl_active_texture)(GL_TEXTURE0);
+            (self.fn_gl_bind_texture)(GL_TEXTURE_2D, tex_id);
+            if self.tex_uniform >= 0 {
+                (self.fn_gl_uniform_1i)(self.tex_uniform, 0);
+            }
+            if self.tex_rect_uniform >= 0 {
+                (self.fn_gl_uniform_4f)(self.tex_rect_uniform, cx, cy, hw, hh);
+            }
+            if self.pos_loc >= 0 {
+                let loc = self.pos_loc as u32;
+                (self.fn_gl_enable_vertex_attrib_array)(loc);
+                (self.fn_gl_vertex_attrib_pointer)(
+                    loc,
+                    2,
+                    GL_FLOAT,
+                    GL_FALSE,
+                    0,
+                    QUAD.as_ptr().cast::<c_void>(),
+                );
+            }
+            (self.fn_gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+        }
+    }
+
+    /// Importa un DMA-BUF (`fd`, `width`, `height`, `fourcc`, `stride`, `offset`) como textura GLES2 vía `EGLImageKHR`.
+    pub fn import_dmabuf_texture(
+        &mut self,
+        client_id: u64,
+        buffer_id: u32,
+        fd: i32,
+        width: i32,
+        height: i32,
+        fourcc: u32,
+        offset: i32,
+        stride: i32,
+    ) -> Option<u32> {
+        if let Some(&tex) = self.window_textures.get(&(client_id, buffer_id)) {
+            return Some(tex);
+        }
+        let create_img = self.fn_egl_create_image?;
+        let destroy_img = self.fn_egl_destroy_image?;
+        let target_tex = self.fn_gl_egl_image_target_tex?;
+
+        let attribs = [
+            0x3057, // EGL_WIDTH
+            width,
+            0x3056, // EGL_HEIGHT
+            height,
+            EGL_LINUX_DRM_FOURCC_EXT,
+            fourcc as i32,
+            EGL_DMA_BUF_PLANE0_FD_EXT,
+            fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+            offset,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT,
+            stride,
+            EGL_NONE,
+        ];
+        unsafe {
+            let img = create_img(
+                self.egl_display,
+                ptr::null_mut(),
+                EGL_LINUX_DMA_BUF_EXT,
+                ptr::null_mut(),
+                attribs.as_ptr(),
+            );
+            if img.is_null() {
+                return None;
+            }
+            let mut tex: c_uint = 0;
+            (self.fn_gl_gen_textures)(1, &mut tex);
+            (self.fn_gl_bind_texture)(GL_TEXTURE_2D, tex);
+            (self.fn_gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (self.fn_gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (self.fn_gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.fn_gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            target_tex(GL_TEXTURE_2D, img);
+            destroy_img(self.egl_display, img);
+            self.window_textures.insert((client_id, buffer_id), tex);
+            Some(tex)
+        }
+    }
+
+    fn get_or_upload_shm_texture(
+        &mut self,
+        client_id: u64,
+        buffer_id: u32,
+        w: u32,
+        h: u32,
+        pixels: &[u8],
+    ) -> u32 {
+        if let Some(&tex) = self.window_textures.get(&(client_id, buffer_id)) {
+            return tex;
+        }
+        let mut tex: c_uint = 0;
+        unsafe {
+            (self.fn_gl_gen_textures)(1, &mut tex);
+            (self.fn_gl_bind_texture)(GL_TEXTURE_2D, tex);
+            (self.fn_gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (self.fn_gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (self.fn_gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.fn_gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (self.fn_gl_tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as i32,
+                w as i32,
+                h as i32,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixels.as_ptr().cast::<c_void>(),
+            );
+        }
+        self.window_textures.insert((client_id, buffer_id), tex);
+        tex
+    }
+
+    /// Composición acelerada por GPU por ventana (texturas cacheadas + marcos SSD + taskbar).
+    pub fn render_scene(
+        &mut self,
+        wm: &WindowManager,
+        clients: &HashMap<u64, ClientState>,
+        theme: &ThemeConfig,
+        clock_text: &str,
+        ui_fb: &mut Framebuffer,
+    ) -> Option<(u32, u32)> {
+        let r = ((theme.desktop_bg >> 16) & 0xFF) as f32 / 255.0;
+        let g = ((theme.desktop_bg >> 8) & 0xFF) as f32 / 255.0;
+        let b = (theme.desktop_bg & 0xFF) as f32 / 255.0;
+        unsafe {
+            (self.fn_gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
+            (self.fn_gl_viewport)(0, 0, self.width as i32, self.height as i32);
+            (self.fn_gl_enable)(GL_BLEND);
+            (self.fn_gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.fn_gl_clear_color)(r, g, b, 1.0);
+            (self.fn_gl_clear)(GL_COLOR_BUFFER_BIT);
+        }
+
+        for win in &wm.windows {
+            if win.workspace != wm.active_workspace || win.state == WindowState::Minimized {
+                continue;
+            }
+            let focused = wm.focused_window == Some(win.id);
+            let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
+                maximized_window_rect(self.width as i32, self.height as i32)
+            } else {
+                (win.x, win.y, win.width as i32, win.height as i32)
+            };
+            let fw = cw + BORDER_WIDTH * 2;
+            let fh = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
+
+            // Marco SSD + barra de título + botones
+            self.draw_rect_solid(wx, wy, fw, fh, 0xFFC0_C0C0);
+            let tb_x = wx + BORDER_WIDTH;
+            let tb_y = wy + BORDER_WIDTH;
+            let tb_color = if focused {
+                theme.titlebar_active
+            } else {
+                theme.titlebar_inactive
+            };
+            self.draw_rect_solid(tb_x, tb_y, cw, TITLEBAR_HEIGHT, tb_color);
+            let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
+            for bx in [min_x, max_x, close_x] {
+                self.draw_rect_solid(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
+            }
+
+            let client_x = wx + BORDER_WIDTH;
+            let client_y = wy + BORDER_WIDTH + TITLEBAR_HEIGHT;
+            self.draw_rect_solid(client_x, client_y, cw, ch, 0xFF1E_1E1E);
+
+            if let Some(buf_id) = win.buffer_id
+                && let Some(client) = clients.get(&win.client_id)
+            {
+                if let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id) {
+                    let tw = shm_buf.width.min(cw.max(0) as u32);
+                    let th = shm_buf.height.min(ch.max(0) as u32);
+                    let tex =
+                        self.get_or_upload_shm_texture(win.client_id, buf_id, shm_buf.width, shm_buf.height, pixels);
+                    self.draw_rect_tex(tex, client_x, client_y, tw as i32, th as i32);
+                } else if let Some(dmabuf) = client.dmabuf_buffers.get(&buf_id)
+                    && let Some(tex) = self.import_dmabuf_texture(
+                        win.client_id,
+                        buf_id,
+                        dmabuf.fd.as_raw_fd(),
+                        dmabuf.width,
+                        dmabuf.height,
+                        dmabuf.format,
+                        dmabuf.offset,
+                        dmabuf.stride,
+                    )
+                {
+                    let tw = dmabuf.width.min(cw.max(0));
+                    let th = dmabuf.height.min(ch.max(0));
+                    self.draw_rect_tex(tex, client_x, client_y, tw, th);
+                }
+            }
+        }
+
+        // Renderizar taskbar en `ui_fb` (solo franja inferior) y subir como textura GPU
+        render_taskbar(ui_fb, wm, clock_text, theme.taskbar_bg);
+        let tb_y = (ui_fb.height as i32 - TASKBAR_HEIGHT).max(0) as usize;
+        let row_start = tb_y * ui_fb.width as usize;
+        if row_start < ui_fb.pixels.len() {
+            unsafe {
+                (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
+                (self.fn_gl_tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as i32,
+                    ui_fb.width as i32,
+                    TASKBAR_HEIGHT,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ui_fb.pixels[row_start..].as_ptr().cast::<c_void>(),
+                );
+            }
+            self.draw_rect_tex(
+                self.texture,
+                0,
+                tb_y as i32,
+                ui_fb.width as i32,
+                TASKBAR_HEIGHT,
+            );
+        }
+
+        if self.egl_surface.is_null() {
+            return None;
+        }
+        unsafe {
+            (self.fn_egl_swap_buffers)(self.egl_display, self.egl_surface);
             if !self.prev_bo.is_null() {
                 (self.fn_gbm_surface_release_buffer)(self.gbm_surface, self.prev_bo);
                 self.prev_bo = ptr::null_mut();
@@ -671,8 +1056,12 @@ impl Drop for GpuRenderer {
                 (self.fn_gl_delete_framebuffers)(1, &self.fbo);
                 (self.fn_gl_delete_textures)(1, &self.fbo_tex);
             }
+            for &tex in self.window_textures.values() {
+                (self.fn_gl_delete_textures)(1, &tex);
+            }
             (self.fn_gl_delete_textures)(1, &self.texture);
             (self.fn_gl_delete_program)(self.program);
+            (self.fn_gl_delete_program)(self.solid_program);
             (self.fn_egl_make_current)(
                 self.egl_display,
                 ptr::null_mut(),

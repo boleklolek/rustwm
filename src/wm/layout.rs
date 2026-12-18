@@ -18,6 +18,7 @@ pub const TASKBAR_ITEM_GAP: i32 = 4;
 
 pub const WS_BTN_W: i32 = 18;
 pub const WS_BTN_GAP: i32 = 2;
+pub const SYS_MON_W: i32 = 82;
 pub const CLOCK_MIN_W: i32 = 46;
 
 pub const MENU_X: i32 = 4;
