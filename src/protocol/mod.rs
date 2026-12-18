@@ -345,7 +345,7 @@ impl ClientState {
             return Ok(());
         }
 
-        let _version = read_u32(&msg.payload, rest_offset)?;
+        let version = read_u32(&msg.payload, rest_offset)?;
         let new_id = read_u32(&msg.payload, rest_offset + 4)?;
 
         let kind = match interface.as_str() {
@@ -376,7 +376,7 @@ impl ClientState {
                 send_output_info(stream, new_id, 1024, 768, 60_000, "HEADLESS-1")?;
             }
             ObjectKind::LinuxDmabuf => {
-                send_dmabuf_formats(stream, new_id)?;
+                send_dmabuf_formats(stream, new_id, version)?;
             }
             _ => {}
         }

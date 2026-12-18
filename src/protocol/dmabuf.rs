@@ -11,7 +11,7 @@ pub const ZWP_LINUX_DMABUF_V1_DESTROY_OPCODE: u16 = 0;
 pub const ZWP_LINUX_DMABUF_V1_CREATE_PARAMS_OPCODE: u16 = 1;
 
 pub const ZWP_LINUX_DMABUF_V1_FORMAT_EVENT: u16 = 0;
-pub const ZWP_LINUX_DMABUF_V1_MODIFIER_EVENT: u16 = 3;
+pub const ZWP_LINUX_DMABUF_V1_MODIFIER_EVENT: u16 = 1;
 
 pub const ZWP_LINUX_BUFFER_PARAMS_V1_DESTROY_OPCODE: u16 = 0;
 pub const ZWP_LINUX_BUFFER_PARAMS_V1_ADD_OPCODE: u16 = 1;
@@ -41,8 +41,8 @@ pub struct DmabufBuffer {
     pub format: u32,
 }
 
-/// Anuncia los formatos y modificadores DMA-BUF soportados al enlazar `zwp_linux_dmabuf_v1`.
-pub fn send_dmabuf_formats(stream: &UnixStream, dmabuf_id: u32) -> io::Result<()> {
+/// Anuncia los formatos (y modificadores si `version >= 3`) DMA-BUF soportados al enlazar `zwp_linux_dmabuf_v1`.
+pub fn send_dmabuf_formats(stream: &UnixStream, dmabuf_id: u32, version: u32) -> io::Result<()> {
     for fourcc in [DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888] {
         let fmt_ev = WaylandMessage::serialize(
             dmabuf_id,
@@ -51,14 +51,19 @@ pub fn send_dmabuf_formats(stream: &UnixStream, dmabuf_id: u32) -> io::Result<()
         );
         send_msg(stream, &fmt_ev, &[])?;
 
-        for (mod_hi, mod_lo) in [(0u32, 0u32), (0x00FF_FFFFu32, 0xFFFF_FFFFu32)] {
-            let mut payload = Vec::with_capacity(12);
-            payload.extend_from_slice(&fourcc.to_ne_bytes());
-            payload.extend_from_slice(&mod_hi.to_ne_bytes());
-            payload.extend_from_slice(&mod_lo.to_ne_bytes());
-            let mod_ev =
-                WaylandMessage::serialize(dmabuf_id, ZWP_LINUX_DMABUF_V1_MODIFIER_EVENT, &payload);
-            send_msg(stream, &mod_ev, &[])?;
+        if version >= 3 {
+            for (mod_hi, mod_lo) in [(0u32, 0u32), (0x00FF_FFFFu32, 0xFFFF_FFFFu32)] {
+                let mut payload = Vec::with_capacity(12);
+                payload.extend_from_slice(&fourcc.to_ne_bytes());
+                payload.extend_from_slice(&mod_hi.to_ne_bytes());
+                payload.extend_from_slice(&mod_lo.to_ne_bytes());
+                let mod_ev = WaylandMessage::serialize(
+                    dmabuf_id,
+                    ZWP_LINUX_DMABUF_V1_MODIFIER_EVENT,
+                    &payload,
+                );
+                send_msg(stream, &mod_ev, &[])?;
+            }
         }
     }
     Ok(())
