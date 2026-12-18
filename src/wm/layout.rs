@@ -23,7 +23,7 @@ pub const CLOCK_MIN_W: i32 = 46;
 
 pub const MENU_X: i32 = 4;
 pub const MENU_W: i32 = 136;
-pub const MENU_H: i32 = 74;
+pub const MENU_H: i32 = 96;
 
 pub const WIN_BTN_SIZE: i32 = 16;
 pub const WIN_BTN_Y_OFF: i32 = 3;

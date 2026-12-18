@@ -185,7 +185,10 @@ pub fn render_taskbar(fb: &mut Framebuffer, wm: &WindowManager, clock_text: &str
         let menu_y = y - MENU_H;
         fb.fill_rect(MENU_X, menu_y, MENU_W, MENU_H, 0xFFC8_C8C8);
         fb.draw_bevel_rect(MENU_X, menu_y, MENU_W, MENU_H, true);
-        for (idx, label) in ["Terminal", "Minimizar", "Cerrar"].iter().enumerate() {
+        for (idx, label) in ["Terminal", "Navegador", "Minimizar", "Cerrar"]
+            .iter()
+            .enumerate()
+        {
             let iy = menu_y + 8 + (idx as i32) * 22;
             draw_text_5x7(fb, MENU_X + 12, iy, label, 0xFF10_1010);
         }

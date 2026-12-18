@@ -39,15 +39,16 @@ use wire::{WaylandMessage, recv_msg};
 use wm::{ClickEffect, HitTarget, WindowManager, WmAction};
 
 fn spawn_wayland_app(cmd: &str, socket_name: &str) {
-    let candidates: &[&str] = if cmd == "terminal" {
-        &["alacritty", "kitty", "gnome-terminal", "xterm"]
-    } else {
-        &[cmd]
+    let candidates: &[&str] = match cmd {
+        "terminal" => &["alacritty", "kitty", "gnome-terminal", "xterm"],
+        "browser" => &["firefox", "chromium", "google-chrome-stable"],
+        _ => &[cmd],
     };
 
     for bin in candidates {
         if Command::new(bin)
             .env("WAYLAND_DISPLAY", socket_name)
+            .env("MOZ_ENABLE_WAYLAND", "1")
             .env_remove("DISPLAY")
             .stdin(Stdio::null())
             .spawn()
@@ -795,6 +796,15 @@ fn main() -> io::Result<()> {
                                 15 if pressed && alt_down => {
                                     // Alt+Tab cicla foco entre ventanas del workspace activo
                                     wm.cycle_focus();
+                                    add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                                }
+                                28 if pressed && alt_down => {
+                                    // Alt+Enter abre terminal
+                                    spawn_wayland_app("terminal", &socket_name);
+                                }
+                                57 if pressed && alt_down => {
+                                    // Alt+Space abre/cierra el menú Inicio
+                                    wm.menu_open = !wm.menu_open;
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
                                 2..=5 if pressed && alt_down => {

@@ -918,6 +918,19 @@ impl GpuRenderer {
             (self.fn_gl_clear)(GL_COLOR_BUFFER_BIT);
         }
 
+        // Libera en VRAM las texturas de buffers destruidos o clientes desconectados
+        let fn_del_tex = self.fn_gl_delete_textures;
+        self.window_textures.retain(|&(cid, bid), &mut tex| {
+            let alive = clients.get(&cid).is_some_and(|c| {
+                c.shm.buffers.contains_key(&bid) || c.dmabuf_buffers.contains_key(&bid)
+            });
+            if !alive {
+                // SAFETY: `tex` es una textura GL válida creada en este contexto.
+                unsafe { fn_del_tex(1, &tex) };
+            }
+            alive
+        });
+
         for win in &wm.windows {
             if win.workspace != wm.active_workspace || win.state == WindowState::Minimized {
                 continue;

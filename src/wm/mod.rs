@@ -432,7 +432,7 @@ impl WindowManager {
             let menu_y = screen_h - TASKBAR_HEIGHT - MENU_H;
             if x >= MENU_X && x < MENU_X + MENU_W && y >= menu_y && y < screen_h - TASKBAR_HEIGHT
             {
-                let idx = ((y - menu_y) / 24).clamp(0, 2) as usize;
+                let idx = ((y - menu_y) / 24).clamp(0, 3) as usize;
                 return Some(HitTarget::MenuItem(idx));
             }
         }
@@ -563,14 +563,15 @@ impl WindowManager {
                 self.menu_open = false;
                 match idx {
                     0 => ClickEffect::LaunchApp(String::from("terminal")),
-                    1 => {
+                    1 => ClickEffect::LaunchApp(String::from("browser")),
+                    2 => {
                         for win in &mut self.windows {
                             win.state = WindowState::Minimized;
                         }
                         self.focused_window = None;
                         ClickEffect::Redraw
                     }
-                    2 => {
+                    3 => {
                         self.exit_requested = true;
                         ClickEffect::ExitSession
                     }
