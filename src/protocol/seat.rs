@@ -23,6 +23,7 @@ pub const WL_POINTER_ENTER_EVENT: u16 = 0;
 pub const WL_POINTER_LEAVE_EVENT: u16 = 1;
 pub const WL_POINTER_MOTION_EVENT: u16 = 2;
 pub const WL_POINTER_BUTTON_EVENT: u16 = 3;
+pub const WL_POINTER_AXIS_EVENT: u16 = 4;
 pub const WL_POINTER_FRAME_EVENT: u16 = 5;
 
 pub const WL_KEYBOARD_KEYMAP_EVENT: u16 = 0;
@@ -176,6 +177,30 @@ pub fn send_pointer_button(
     send_msg(
         stream,
         &WaylandMessage::serialize(pointer_id, WL_POINTER_BUTTON_EVENT, &payload),
+        &[],
+    )?;
+    send_msg(
+        stream,
+        &WaylandMessage::serialize(pointer_id, WL_POINTER_FRAME_EVENT, &[]),
+        &[],
+    )?;
+    Ok(())
+}
+
+pub fn send_pointer_axis(
+    stream: &UnixStream,
+    pointer_id: u32,
+    time_ms: u32,
+    axis: u32,
+    value: i32,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(12);
+    payload.extend_from_slice(&time_ms.to_ne_bytes());
+    payload.extend_from_slice(&axis.to_ne_bytes());
+    payload.extend_from_slice(&to_wl_fixed(value).to_ne_bytes());
+    send_msg(
+        stream,
+        &WaylandMessage::serialize(pointer_id, WL_POINTER_AXIS_EVENT, &payload),
         &[],
     )?;
     send_msg(

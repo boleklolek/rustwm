@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RUSTRIX_SO="/home/bolek/Proyectos/rustix/target/release/librustrix.so"
+RUSTRIX_SO="${RUSTRIX_SO:-$ROOT_DIR/../rustix/target/release/librustrix.so}"
 
 echo "Instalando RustWM en el sistema (requiere sudo)..."
 sudo install -Dm755 "$ROOT_DIR/target/release/rustwm_wayland_rs" /usr/local/bin/rustwm_wayland_rs

@@ -28,8 +28,8 @@ use compositor::{
 use protocol::ClientState;
 use protocol::data_device::ClipboardState;
 use protocol::seat::{
-    send_keyboard_key, send_keyboard_modifiers, send_pointer_button, send_pointer_enter,
-    send_pointer_leave, send_pointer_motion,
+    send_keyboard_key, send_keyboard_modifiers, send_pointer_axis, send_pointer_button,
+    send_pointer_enter, send_pointer_leave, send_pointer_motion,
 };
 use protocol::xdg::{send_toplevel_close, send_toplevel_configure};
 use script_bridge::{NoopScriptRuntime, RustrixRuntime, ScriptRuntime, WmEvent, dispatch_events};
@@ -173,14 +173,54 @@ fn main() -> io::Result<()> {
             }
         });
 
-    let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    let socket_name = "wayland-9";
-    let socket_path = PathBuf::from(&runtime_dir).join(socket_name);
-    let ppm_path = PathBuf::from(&runtime_dir).join("rswaywm_frame.ppm");
+    let explicit_socket = args
+        .windows(2)
+        .find(|w| w[0] == "--socket")
+        .map(|w| w[1].clone())
+        .or_else(|| env::var("RUSTWM_SOCKET").ok().filter(|s| !s.is_empty()));
 
-    if socket_path.exists() {
-        fs::remove_file(&socket_path)?;
-    }
+    let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let (socket_name, socket_path) = if let Some(name) = explicit_socket {
+        let path = PathBuf::from(&runtime_dir).join(&name);
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        (name, path)
+    } else {
+        let mut chosen = None;
+        for candidate in [
+            "wayland-9",
+            "wayland-1",
+            "wayland-2",
+            "wayland-3",
+            "wayland-4",
+            "wayland-5",
+            "wayland-6",
+            "wayland-7",
+            "wayland-8",
+            "wayland-0",
+        ] {
+            let path = PathBuf::from(&runtime_dir).join(candidate);
+            if !path.exists() {
+                chosen = Some((candidate.to_string(), path));
+                break;
+            }
+            // Si es un socket huérfano (ConnectionRefused), lo reutilizamos sin pisar compositores activos.
+            if let Err(e) = UnixStream::connect(&path)
+                && e.kind() == io::ErrorKind::ConnectionRefused
+            {
+                let _ = fs::remove_file(&path);
+                chosen = Some((candidate.to_string(), path));
+                break;
+            }
+        }
+        chosen.unwrap_or_else(|| {
+            let name = String::from("wayland-9");
+            let path = PathBuf::from(&runtime_dir).join(&name);
+            (name, path)
+        })
+    };
+    let ppm_path = PathBuf::from(&runtime_dir).join("rswaywm_frame.ppm");
 
     // SAFETY: `handle_shutdown_signal` solo escribe en un `AtomicBool` lock-free.
     unsafe {
@@ -624,7 +664,7 @@ fn main() -> io::Result<()> {
                                             );
                                         }
                                         ClickEffect::LaunchApp(app) => {
-                                            spawn_wayland_app(&app, socket_name);
+                                            spawn_wayland_app(&app, &socket_name);
                                             add_damage(
                                                 &mut frame_damage,
                                                 DirtyRect::full(fb_w, fb_h),
@@ -661,6 +701,19 @@ fn main() -> io::Result<()> {
                                         button,
                                         pressed,
                                     );
+                                }
+                            }
+                        }
+                        InputAction::PointerAxis { horizontal, value } => {
+                            if let Some(HitTarget::ClientArea { id, .. }) =
+                                wm.hit_test(cursor_x, cursor_y, fb_w as i32, fb_h as i32)
+                                && let Some(win) = wm.windows.iter().find(|w| w.id == id)
+                                && let (Some(stream), Some(client)) =
+                                    (streams.get(&win.client_id), clients.get(&win.client_id))
+                            {
+                                let axis = u32::from(horizontal);
+                                for &pid in &client.pointer_ids {
+                                    let _ = send_pointer_axis(stream, pid, time_ms, axis, value);
                                 }
                             }
                         }
@@ -770,7 +823,7 @@ fn main() -> io::Result<()> {
                     break;
                 }
                 for cmd in wm.drain_spawns() {
-                    spawn_wayland_app(&cmd, socket_name);
+                    spawn_wayland_app(&cmd, &socket_name);
                 }
                 pending_close.retain(|&(cid, tid)| {
                     wm.windows

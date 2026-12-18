@@ -18,6 +18,8 @@ pub const EV_ABS: u16 = 0x03;
 
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
+pub const REL_HWHEEL: u16 = 0x06;
+pub const REL_WHEEL: u16 = 0x08;
 
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
@@ -41,6 +43,7 @@ pub struct LinuxInputEvent {
 pub enum InputAction {
     PointerMove { dx: i32, dy: i32 },
     PointerButton { button: u32, pressed: bool },
+    PointerAxis { horizontal: bool, value: i32 },
     Key { keycode: u32, pressed: bool },
 }
 
@@ -129,6 +132,14 @@ fn decode_raw_event_with_state(bytes: &[u8], state: &mut DeviceState) -> Option<
         EV_SYN => None,
         EV_REL if code == REL_X => Some(InputAction::PointerMove { dx: value, dy: 0 }),
         EV_REL if code == REL_Y => Some(InputAction::PointerMove { dx: 0, dy: value }),
+        EV_REL if code == REL_WHEEL && value != 0 => Some(InputAction::PointerAxis {
+            horizontal: false,
+            value: -value * 15,
+        }),
+        EV_REL if code == REL_HWHEEL && value != 0 => Some(InputAction::PointerAxis {
+            horizontal: true,
+            value: value * 15,
+        }),
         EV_ABS if code == ABS_X || code == ABS_MT_POSITION_X => {
             let dx = state.last_abs_x.map_or(0, |prev| (value - prev) / 4);
             state.last_abs_x = Some(match state.last_abs_x {
@@ -227,6 +238,31 @@ mod tests {
         assert_eq!(
             decode_raw_event_with_state(&raw, &mut state),
             Some(InputAction::PointerMove { dx: 1, dy: 0 })
+        );
+    }
+
+    #[test]
+    fn decode_mouse_wheel_axis() {
+        let mut raw = [0u8; 24];
+        raw[16..18].copy_from_slice(&EV_REL.to_ne_bytes());
+        raw[18..20].copy_from_slice(&REL_WHEEL.to_ne_bytes());
+        raw[20..24].copy_from_slice(&1i32.to_ne_bytes());
+        assert_eq!(
+            decode_raw_event(&raw),
+            Some(InputAction::PointerAxis {
+                horizontal: false,
+                value: -15,
+            })
+        );
+
+        raw[18..20].copy_from_slice(&REL_HWHEEL.to_ne_bytes());
+        raw[20..24].copy_from_slice(&(-1i32).to_ne_bytes());
+        assert_eq!(
+            decode_raw_event(&raw),
+            Some(InputAction::PointerAxis {
+                horizontal: true,
+                value: -15,
+            })
         );
     }
 }
