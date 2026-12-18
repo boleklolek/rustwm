@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=RustWM (Wayland - CPU)
+Comment=Pure Rust Wayland Compositor (CPU Software SHM)
+Exec=/usr/local/bin/rustwm-session --cpu
+Type=Application
+DesktopNames=RustWM

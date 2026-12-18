@@ -8,6 +8,7 @@ use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::io;
 use std::path::Path;
 
+use crate::backend::RenderBackendMode;
 use crate::backend::ppm::ThemeConfig;
 use crate::wm::{WindowManager, WmAction};
 
@@ -37,6 +38,9 @@ pub trait ScriptRuntime {
     fn theme(&self) -> ThemeConfig {
         ThemeConfig::default()
     }
+    fn render_mode(&self) -> RenderBackendMode {
+        RenderBackendMode::Auto
+    }
 }
 
 /// Runtime nulo por defecto cuando no hay scripts JS cargados.
@@ -65,6 +69,7 @@ type FnSetFunction = unsafe extern "C" fn(*mut c_void, *const c_char, NativeCall
 struct ScriptHostState {
     queued_actions: Vec<WmAction>,
     theme: ThemeConfig,
+    render_mode: RenderBackendMode,
     fn_value_to_number: FnValueToNumber,
     fn_value_to_string: FnValueToString,
     fn_free_string: FnFreeString,
@@ -338,6 +343,24 @@ unsafe extern "C" fn js_wm_set_theme(
     unsafe { (host.fn_value_undefined)() }
 }
 
+unsafe extern "C" fn js_wm_set_render_mode(
+    _ctx: *mut c_void,
+    argc: c_int,
+    argv: *const *const c_void,
+    userdata: *mut c_void,
+) -> *mut c_void {
+    if userdata.is_null() {
+        return std::ptr::null_mut();
+    }
+    let host = unsafe { &mut *(userdata as *mut ScriptHostState) };
+    if let Some(s) = unsafe { host.arg_string(argc, argv, 0) }
+        && let Some(mode) = RenderBackendMode::parse(&s)
+    {
+        host.render_mode = mode;
+    }
+    unsafe { (host.fn_value_undefined)() }
+}
+
 /// Adaptador dinámico hacia `librustrix.so` vía `dlopen`.
 pub struct RustrixRuntime {
     lib_handle: *mut c_void,
@@ -409,6 +432,7 @@ impl RustrixRuntime {
             let mut host = Box::new(ScriptHostState {
                 queued_actions: Vec::new(),
                 theme: ThemeConfig::default(),
+                render_mode: RenderBackendMode::Auto,
                 fn_value_to_number,
                 fn_value_to_string,
                 fn_free_string,
@@ -428,6 +452,7 @@ impl RustrixRuntime {
                 (b"wm_spawn\0", js_wm_spawn),
                 (b"wm_exit\0", js_wm_exit),
                 (b"wm_set_theme\0", js_wm_set_theme),
+                (b"wm_set_render_mode\0", js_wm_set_render_mode),
             ] {
                 fn_set_function(ctx, name.as_ptr().cast::<c_char>(), Some(cb), host_ptr);
             }
@@ -509,6 +534,10 @@ fn escape_js_str(s: &str) -> String {
 impl ScriptRuntime for RustrixRuntime {
     fn theme(&self) -> ThemeConfig {
         self.host.theme
+    }
+
+    fn render_mode(&self) -> RenderBackendMode {
+        self.host.render_mode
     }
 
     fn on_event(&mut self, event: &WmEvent) -> Vec<WmAction> {
@@ -686,5 +715,19 @@ mod tests {
         assert_eq!(wm.active_workspace, 2);
         assert_eq!(wm.windows[0].workspace, 2);
         assert_eq!(wm.focused_window, Some(win_id));
+    }
+
+    #[test]
+    fn rustrix_can_customize_render_mode() {
+        let lib_path = Path::new("/home/bolek/Proyectos/rustix/target/release/librustrix.so");
+        if !lib_path.exists() {
+            return;
+        }
+        let mut rt = RustrixRuntime::load(lib_path).expect("cargar librustrix.so");
+        assert_eq!(rt.render_mode(), RenderBackendMode::Auto);
+        rt.eval(r#"wm_set_render_mode("gpu");"#).unwrap();
+        assert_eq!(rt.render_mode(), RenderBackendMode::Gpu);
+        rt.eval(r#"wm_set_render_mode("cpu");"#).unwrap();
+        assert_eq!(rt.render_mode(), RenderBackendMode::Cpu);
     }
 }

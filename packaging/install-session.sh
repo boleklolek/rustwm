@@ -12,6 +12,8 @@ if [ -f "$RUSTRIX_SO" ]; then
     sudo install -Dm755 "$RUSTRIX_SO" /usr/local/lib/librustrix.so
 fi
 sudo install -Dm644 "$ROOT_DIR/packaging/rustwm.desktop" /usr/share/wayland-sessions/rustwm.desktop
+sudo install -Dm644 "$ROOT_DIR/packaging/rustwm-gpu.desktop" /usr/share/wayland-sessions/rustwm-gpu.desktop
+sudo install -Dm644 "$ROOT_DIR/packaging/rustwm-cpu.desktop" /usr/share/wayland-sessions/rustwm-cpu.desktop
 
 if ! id -nG "$USER" | grep -qw input || ! id -nG "$USER" | grep -qw video; then
     echo "Agregando usuario '$USER' a los grupos 'input' y 'video' para acceso a teclado/ratón/DRM..."

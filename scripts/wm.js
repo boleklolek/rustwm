@@ -3,6 +3,8 @@
 //   cargo run --release -- --script scripts/wm.js
 
 wm_set_theme("#2B5868", "#1A4B8C", "#C0C0C0");
+// Modo de renderizado: "auto" (GPU si hay soporte, sino CPU), "gpu" o "cpu"
+wm_set_render_mode("auto");
 
 function on_wm_event(kind, id, title) {
     if (kind === "title" && title.indexOf("Información") !== -1) {

@@ -18,8 +18,14 @@ pub const XDG_SURFACE_SET_WINDOW_GEOMETRY_OPCODE: u16 = 3;
 pub const XDG_SURFACE_ACK_CONFIGURE_OPCODE: u16 = 4;
 pub const XDG_SURFACE_CONFIGURE_EVENT: u16 = 0;
 
+pub const XDG_POSITIONER_DESTROY_OPCODE: u16 = 0;
+pub const XDG_POSITIONER_SET_SIZE_OPCODE: u16 = 1;
+pub const XDG_POSITIONER_SET_ANCHOR_RECT_OPCODE: u16 = 2;
+pub const XDG_POSITIONER_SET_OFFSET_OPCODE: u16 = 6;
+
 pub const XDG_POPUP_DESTROY_OPCODE: u16 = 0;
 pub const XDG_POPUP_CONFIGURE_EVENT: u16 = 0;
+pub const XDG_POPUP_POPUP_DONE_EVENT: u16 = 1;
 
 pub const ZXDG_DECORATION_MANAGER_DESTROY_OPCODE: u16 = 0;
 pub const ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE: u16 = 1;
@@ -50,11 +56,45 @@ pub struct XdgSurfaceInfo {
     pub acked_serial: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct XdgPositionerInfo {
+    pub size: (i32, i32),
+    pub anchor_rect: (i32, i32, i32, i32),
+    pub offset: (i32, i32),
+}
+
+impl Default for XdgPositionerInfo {
+    fn default() -> Self {
+        Self {
+            size: (200, 150),
+            anchor_rect: (0, 0, 0, 0),
+            offset: (0, 0),
+        }
+    }
+}
+
+impl XdgPositionerInfo {
+    pub fn compute_rect(&self) -> (i32, i32, i32, i32) {
+        let x = self.anchor_rect.0 + self.offset.0;
+        let y = self.anchor_rect.1 + self.anchor_rect.3 + self.offset.1;
+        (x, y, self.size.0.max(1), self.size.1.max(1))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct XdgPopupInfo {
+    pub wl_surface_id: u32,
+    pub parent_xdg_surface_id: u32,
+    pub rect: (i32, i32, i32, i32),
+}
+
 #[derive(Debug)]
 pub struct XdgState {
     pub surfaces: HashMap<u32, XdgSurfaceInfo>,
     pub toplevel_to_xdg_surface: HashMap<u32, u32>,
     pub deco_to_toplevel: HashMap<u32, u32>,
+    pub positioners: HashMap<u32, XdgPositionerInfo>,
+    pub popups: HashMap<u32, XdgPopupInfo>,
     next_serial: u32,
 }
 
@@ -64,6 +104,8 @@ impl Default for XdgState {
             surfaces: HashMap::new(),
             toplevel_to_xdg_surface: HashMap::new(),
             deco_to_toplevel: HashMap::new(),
+            positioners: HashMap::new(),
+            popups: HashMap::new(),
             next_serial: 1,
         }
     }
@@ -167,18 +209,19 @@ pub fn send_toplevel_close(stream: &UnixStream, toplevel_id: u32) -> io::Result<
     Ok(())
 }
 
-/// Envía `xdg_popup::configure` seguido de `xdg_surface::configure(serial)`.
+/// Envía `xdg_popup::configure` con su geometría calculada seguido de `xdg_surface::configure(serial)`.
 pub fn send_popup_configure(
     stream: &UnixStream,
     xdg_surface_id: u32,
     popup_id: u32,
     serial: u32,
+    rect: (i32, i32, i32, i32),
 ) -> io::Result<()> {
     let mut payload = Vec::with_capacity(16);
-    payload.extend_from_slice(&0i32.to_ne_bytes());
-    payload.extend_from_slice(&0i32.to_ne_bytes());
-    payload.extend_from_slice(&200i32.to_ne_bytes());
-    payload.extend_from_slice(&150i32.to_ne_bytes());
+    payload.extend_from_slice(&rect.0.to_ne_bytes());
+    payload.extend_from_slice(&rect.1.to_ne_bytes());
+    payload.extend_from_slice(&rect.2.to_ne_bytes());
+    payload.extend_from_slice(&rect.3.to_ne_bytes());
     send_msg(
         stream,
         &WaylandMessage::serialize(popup_id, XDG_POPUP_CONFIGURE_EVENT, &payload),
@@ -191,6 +234,17 @@ pub fn send_popup_configure(
             XDG_SURFACE_CONFIGURE_EVENT,
             &serial.to_ne_bytes(),
         ),
+        &[],
+    )?;
+    Ok(())
+}
+
+/// Envía `xdg_popup::popup_done` para cerrar un popup descartado.
+#[allow(dead_code)]
+pub fn send_popup_done(stream: &UnixStream, popup_id: u32) -> io::Result<()> {
+    send_msg(
+        stream,
+        &WaylandMessage::serialize(popup_id, XDG_POPUP_POPUP_DONE_EVENT, &[]),
         &[],
     )?;
     Ok(())

@@ -17,8 +17,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use backend::RenderBackendMode;
 use backend::drm::DrmOutput;
 use backend::evdev::{BTN_LEFT, EvdevManager, InputAction};
+use backend::gpu::GpuRenderer;
 use backend::ppm::{DirtyRect, Framebuffer, draw_text_5x7, render_frame};
 use panel::{current_clock_hhmm, ms_until_next_minute};
 use compositor::{
@@ -156,6 +158,29 @@ fn main() -> io::Result<()> {
     let use_drm = args.iter().any(|a| a == "--drm");
     let quiet = args.iter().any(|a| a == "--quiet");
     let no_script = args.iter().any(|a| a == "--no-script");
+    let cli_render_mode = args
+        .iter()
+        .find_map(|a| {
+            if let Some(val) = a.strip_prefix("--render=") {
+                RenderBackendMode::parse(val)
+            } else if a == "--gpu" {
+                Some(RenderBackendMode::Gpu)
+            } else if a == "--cpu" {
+                Some(RenderBackendMode::Cpu)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            args.windows(2)
+                .find(|w| w[0] == "--render")
+                .and_then(|w| RenderBackendMode::parse(&w[1]))
+        })
+        .or_else(|| {
+            env::var("RUSTWM_RENDER")
+                .ok()
+                .and_then(|v| RenderBackendMode::parse(&v))
+        });
     let explicit_script = args
         .windows(2)
         .find(|w| w[0] == "--script")
@@ -298,6 +323,41 @@ fn main() -> io::Result<()> {
         Box::new(NoopScriptRuntime)
     };
     let mut fb = Framebuffer::new(fb_w, fb_h);
+    let requested_render = cli_render_mode.unwrap_or_else(|| script_runtime.render_mode());
+    let mut gpu_renderer = match requested_render {
+        RenderBackendMode::Cpu => None,
+        RenderBackendMode::Gpu => {
+            let res = if let Some(ref drm) = drm_output {
+                GpuRenderer::open_with_drm_fd(drm.fd(), fb_w, fb_h)
+            } else {
+                GpuRenderer::open_render_node(fb_w, fb_h)
+            };
+            match res {
+                Ok(gpu) => Some(gpu),
+                Err(e) => {
+                    eprintln!("[!] Error inicializando aceleración GPU ({e}); usando CPU");
+                    None
+                }
+            }
+        }
+        RenderBackendMode::Auto => {
+            let res = if let Some(ref drm) = drm_output {
+                GpuRenderer::open_with_drm_fd(drm.fd(), fb_w, fb_h)
+            } else {
+                GpuRenderer::open_render_node(fb_w, fb_h)
+            };
+            res.ok()
+        }
+    };
+    println!(
+        "Renderizado activo: {} (config: {})",
+        if gpu_renderer.is_some() {
+            "GPU (GBM/EGL/GLES2)"
+        } else {
+            "CPU (Software SHM)"
+        },
+        requested_render.as_str()
+    );
     let mut streams: HashMap<u64, UnixStream> = HashMap::new();
     let mut clients: HashMap<u64, ClientState> = HashMap::new();
     let mut next_client_id: u64 = 1;
@@ -853,8 +913,20 @@ fn main() -> io::Result<()> {
                 let theme = script_runtime.theme();
                 render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
 
+                let locked_bo = gpu_renderer
+                    .as_mut()
+                    .and_then(|gpu| gpu.present_and_lock_bo(&fb));
                 if let Some(drm) = drm_output.as_mut() {
-                    drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
+                    if let Some((handle, stride)) = locked_bo {
+                        if drm
+                            .present_gbm_bo(handle, stride, Some((cursor_x, cursor_y)))
+                            .is_err()
+                        {
+                            drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
+                        }
+                    } else {
+                        drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
+                    }
                 } else if let Err(err) = fb.write_ppm(&ppm_path) {
                     eprintln!("[!] Error escribiendo PPM: {err}");
                 } else if !quiet {

@@ -5,9 +5,12 @@ export XDG_CURRENT_DESKTOP="RustWM"
 export XDG_SESSION_TYPE="wayland"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-9}"
 
+LOG_FILE="${XDG_RUNTIME_DIR:-/tmp}/rustwm-session.log"
+
 exec /usr/local/bin/rustwm_wayland_rs \
     --drm \
     --quiet \
     --socket "$WAYLAND_DISPLAY" \
     --rustrix /usr/local/lib/librustrix.so \
-    --script /usr/local/share/rustwm/wm.js
+    --script /usr/local/share/rustwm/wm.js \
+    "$@" >"$LOG_FILE" 2>&1

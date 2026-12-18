@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=RustWM (Wayland - GPU)
+Comment=Pure Rust Wayland Compositor (GPU GBM/EGL/GLES2)
+Exec=/usr/local/bin/rustwm-session --gpu
+Type=Application
+DesktopNames=RustWM

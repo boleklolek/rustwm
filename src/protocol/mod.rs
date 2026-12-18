@@ -40,14 +40,16 @@ use surface::{
     WL_SURFACE_FRAME_OPCODE,
 };
 use xdg::{
-    XDG_POPUP_DESTROY_OPCODE, XDG_SURFACE_ACK_CONFIGURE_OPCODE, XDG_SURFACE_DESTROY_OPCODE,
+    XDG_POPUP_DESTROY_OPCODE, XDG_POSITIONER_DESTROY_OPCODE,
+    XDG_POSITIONER_SET_ANCHOR_RECT_OPCODE, XDG_POSITIONER_SET_OFFSET_OPCODE,
+    XDG_POSITIONER_SET_SIZE_OPCODE, XDG_SURFACE_ACK_CONFIGURE_OPCODE, XDG_SURFACE_DESTROY_OPCODE,
     XDG_SURFACE_GET_POPUP_OPCODE, XDG_SURFACE_GET_TOPLEVEL_OPCODE,
     XDG_SURFACE_SET_WINDOW_GEOMETRY_OPCODE, XDG_TOPLEVEL_DESTROY_OPCODE,
     XDG_TOPLEVEL_SET_APP_ID_OPCODE, XDG_TOPLEVEL_SET_MAXIMIZED_OPCODE,
     XDG_TOPLEVEL_SET_MINIMIZED_OPCODE, XDG_TOPLEVEL_SET_TITLE_OPCODE,
     XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE, XDG_WM_BASE_CREATE_POSITIONER_OPCODE,
     XDG_WM_BASE_DESTROY_OPCODE, XDG_WM_BASE_GET_XDG_SURFACE_OPCODE, XDG_WM_BASE_PONG_OPCODE,
-    XdgState, ZXDG_DECORATION_MANAGER_DESTROY_OPCODE,
+    XdgPopupInfo, XdgPositionerInfo, XdgState, ZXDG_DECORATION_MANAGER_DESTROY_OPCODE,
     ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE,
     ZXDG_TOPLEVEL_DECORATION_DESTROY_OPCODE, ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE,
     ZXDG_TOPLEVEL_DECORATION_UNSET_MODE_OPCODE, send_decoration_server_side,
@@ -258,16 +260,12 @@ impl ClientState {
                 Ok(())
             }
             ObjectKind::XdgWmBase => self.handle_xdg_wm_base(msg),
-            ObjectKind::XdgPositioner => {
-                if msg.opcode == 0 {
-                    self.objects.remove(&msg.object_id);
-                }
-                Ok(())
-            }
+            ObjectKind::XdgPositioner => self.handle_xdg_positioner(msg),
             ObjectKind::XdgSurface => self.handle_xdg_surface(stream, msg, wm),
             ObjectKind::XdgToplevel => self.handle_xdg_toplevel(msg, wm),
             ObjectKind::XdgPopup => {
                 if msg.opcode == XDG_POPUP_DESTROY_OPCODE {
+                    self.xdg.popups.remove(&msg.object_id);
                     self.objects.remove(&msg.object_id);
                 }
                 Ok(())
@@ -599,6 +597,7 @@ impl ClientState {
             XDG_WM_BASE_CREATE_POSITIONER_OPCODE if msg.payload.len() >= 4 => {
                 let pos_id = read_u32(&msg.payload, 0)?;
                 self.objects.insert(pos_id, ObjectKind::XdgPositioner);
+                self.xdg.positioners.insert(pos_id, XdgPositionerInfo::default());
             }
             XDG_WM_BASE_GET_XDG_SURFACE_OPCODE if msg.payload.len() >= 8 => {
                 let xdg_surface_id = read_u32(&msg.payload, 0)?;
@@ -610,6 +609,46 @@ impl ClientState {
                 );
             }
             XDG_WM_BASE_PONG_OPCODE => {}
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_xdg_positioner(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            XDG_POSITIONER_DESTROY_OPCODE => {
+                self.xdg.positioners.remove(&msg.object_id);
+                self.objects.remove(&msg.object_id);
+            }
+            XDG_POSITIONER_SET_SIZE_OPCODE if msg.payload.len() >= 8 => {
+                let w = read_i32(&msg.payload, 0)?;
+                let h = read_i32(&msg.payload, 4)?;
+                self.xdg
+                    .positioners
+                    .entry(msg.object_id)
+                    .or_default()
+                    .size = (w, h);
+            }
+            XDG_POSITIONER_SET_ANCHOR_RECT_OPCODE if msg.payload.len() >= 16 => {
+                let x = read_i32(&msg.payload, 0)?;
+                let y = read_i32(&msg.payload, 4)?;
+                let w = read_i32(&msg.payload, 8)?;
+                let h = read_i32(&msg.payload, 12)?;
+                self.xdg
+                    .positioners
+                    .entry(msg.object_id)
+                    .or_default()
+                    .anchor_rect = (x, y, w, h);
+            }
+            XDG_POSITIONER_SET_OFFSET_OPCODE if msg.payload.len() >= 8 => {
+                let ox = read_i32(&msg.payload, 0)?;
+                let oy = read_i32(&msg.payload, 4)?;
+                self.xdg
+                    .positioners
+                    .entry(msg.object_id)
+                    .or_default()
+                    .offset = (ox, oy);
+            }
             _ => {}
         }
         Ok(())
@@ -641,9 +680,26 @@ impl ClientState {
             }
             XDG_SURFACE_GET_POPUP_OPCODE if msg.payload.len() >= 12 => {
                 let popup_id = read_u32(&msg.payload, 0)?;
+                let parent_xdg_surface_id = read_u32(&msg.payload, 4)?;
+                let positioner_id = read_u32(&msg.payload, 8)?;
+                let rect = self
+                    .xdg
+                    .positioners
+                    .get(&positioner_id)
+                    .map_or((0, 0, 200, 150), XdgPositionerInfo::compute_rect);
+                if let Some(info) = self.xdg.surfaces.get(&msg.object_id) {
+                    self.xdg.popups.insert(
+                        popup_id,
+                        XdgPopupInfo {
+                            wl_surface_id: info.wl_surface_id,
+                            parent_xdg_surface_id,
+                            rect,
+                        },
+                    );
+                }
                 self.objects.insert(popup_id, ObjectKind::XdgPopup);
                 let serial = self.xdg.next_serial();
-                send_popup_configure(stream, msg.object_id, popup_id, serial)?;
+                send_popup_configure(stream, msg.object_id, popup_id, serial, rect)?;
             }
             XDG_SURFACE_SET_WINDOW_GEOMETRY_OPCODE if msg.payload.len() >= 16 => {
                 if let Some(info) = self.xdg.surfaces.get_mut(&msg.object_id) {
@@ -1104,5 +1160,99 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state.cursor_surface, None);
+    }
+
+    #[test]
+    fn xdg_positioner_and_popup_configure_with_computed_rect() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        state.objects.insert(10, ObjectKind::XdgWmBase);
+        state.objects.insert(20, ObjectKind::Surface);
+        state.objects.insert(21, ObjectKind::XdgSurface);
+        state.xdg.register_xdg_surface(21, 20);
+        state.objects.insert(22, ObjectKind::Surface);
+        state.objects.insert(23, ObjectKind::XdgSurface);
+        state.xdg.register_xdg_surface(23, 22);
+
+        // create_positioner(30)
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    10,
+                    XDG_WM_BASE_CREATE_POSITIONER_OPCODE,
+                    &30u32.to_ne_bytes(),
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        // set_size(180, 90)
+        let mut sz = Vec::new();
+        sz.extend_from_slice(&180i32.to_ne_bytes());
+        sz.extend_from_slice(&90i32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    30,
+                    XDG_POSITIONER_SET_SIZE_OPCODE,
+                    &sz,
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        // set_anchor_rect(10, 20, 50, 24)
+        let mut ar = Vec::new();
+        ar.extend_from_slice(&10i32.to_ne_bytes());
+        ar.extend_from_slice(&20i32.to_ne_bytes());
+        ar.extend_from_slice(&50i32.to_ne_bytes());
+        ar.extend_from_slice(&24i32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    30,
+                    XDG_POSITIONER_SET_ANCHOR_RECT_OPCODE,
+                    &ar,
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        // get_popup(popup=40, parent=21, positioner=30) en xdg_surface 23
+        let mut gp = Vec::new();
+        gp.extend_from_slice(&40u32.to_ne_bytes());
+        gp.extend_from_slice(&21u32.to_ne_bytes());
+        gp.extend_from_slice(&30u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    23,
+                    XDG_SURFACE_GET_POPUP_OPCODE,
+                    &gp,
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        assert_eq!(state.xdg.popups.get(&40).unwrap().rect, (10, 44, 180, 90));
+
+        let mut buf = [0u8; 128];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!(ev.object_id, 40);
+        assert_eq!(ev.opcode, xdg::XDG_POPUP_CONFIGURE_EVENT);
+        assert_eq!(i32::from_ne_bytes(ev.payload[0..4].try_into().unwrap()), 10);
+        assert_eq!(i32::from_ne_bytes(ev.payload[4..8].try_into().unwrap()), 44);
+        assert_eq!(i32::from_ne_bytes(ev.payload[8..12].try_into().unwrap()), 180);
+        assert_eq!(i32::from_ne_bytes(ev.payload[12..16].try_into().unwrap()), 90);
     }
 }

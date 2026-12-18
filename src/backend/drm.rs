@@ -302,6 +302,7 @@ pub struct DrmOutput {
     flip_pending: bool,
     pending_damage: Option<DirtyRect>,
     prev_damage: DirtyRect,
+    gbm_fbs: Vec<(u32, u32)>,
     pub width: u32,
     pub height: u32,
     mode: DrmModeModeInfo,
@@ -440,6 +441,7 @@ impl DrmOutput {
             flip_pending: false,
             pending_damage: None,
             prev_damage: DirtyRect::full(width, height),
+            gbm_fbs: Vec::new(),
             width,
             height,
             mode: chosen_mode,
@@ -628,6 +630,66 @@ impl DrmOutput {
                 let _ = drm_ioctl(fd, drm_iowr::<DrmModeCrtc>(0xA2), &mut crtc);
                 self.prev_damage = damage;
                 self.back = 1 - self.back;
+            }
+        }
+    }
+
+    /// Registra (si es necesario) un `gbm_bo` como framebuffer DRM y lo presenta vía `PAGE_FLIP`/`SETCRTC`.
+    pub fn present_gbm_bo(
+        &mut self,
+        handle: u32,
+        stride: u32,
+        cursor: Option<(i32, i32)>,
+    ) -> io::Result<()> {
+        if let Some((cx, cy)) = cursor {
+            let _ = self.move_cursor(cx, cy);
+        }
+        let fd = self.file.as_raw_fd();
+        let fb_id = if let Some(&(_, id)) = self.gbm_fbs.iter().find(|&&(h, _)| h == handle) {
+            id
+        } else {
+            let mut fb_cmd = DrmModeFbCmd {
+                width: self.width,
+                height: self.height,
+                pitch: stride,
+                bpp: 32,
+                depth: 24,
+                handle,
+                ..Default::default()
+            };
+            drm_ioctl(fd, drm_iowr::<DrmModeFbCmd>(0xAE), &mut fb_cmd)?;
+            self.gbm_fbs.push((handle, fb_cmd.fb_id));
+            fb_cmd.fb_id
+        };
+
+        let mut flip = DrmModeCrtcPageFlip {
+            crtc_id: self.crtc_id,
+            fb_id,
+            flags: DRM_MODE_PAGE_FLIP_EVENT,
+            reserved: 0,
+            user_data: 0,
+        };
+        match drm_ioctl(fd, drm_iowr::<DrmModeCrtcPageFlip>(0xB0), &mut flip) {
+            Ok(()) => {
+                self.flip_pending = true;
+                Ok(())
+            }
+            Err(e) if e.raw_os_error() == Some(EBUSY) => {
+                self.flip_pending = true;
+                Ok(())
+            }
+            Err(_) => {
+                let mut conn_id_mut = self.connector_id;
+                let mut crtc = DrmModeCrtc {
+                    set_connectors_ptr: ptr::addr_of_mut!(conn_id_mut) as u64,
+                    count_connectors: 1,
+                    crtc_id: self.crtc_id,
+                    fb_id,
+                    mode_valid: 1,
+                    mode: self.mode,
+                    ..Default::default()
+                };
+                drm_ioctl(fd, drm_iowr::<DrmModeCrtc>(0xA2), &mut crtc)
             }
         }
     }

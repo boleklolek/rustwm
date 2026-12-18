@@ -348,6 +348,26 @@ pub fn render_frame(
                 pixels,
             );
         }
+
+        // Popups activos asociados a esta ventana
+        if let Some(client) = clients.get(&win.client_id) {
+            for popup in client.xdg.popups.values() {
+                if popup.parent_xdg_surface_id != win.xdg_surface_id {
+                    continue;
+                }
+                if let Some(surf) = client.surfaces.surfaces.get(&popup.wl_surface_id)
+                    && let Some(buf_id) = surf.attached_buffer
+                    && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
+                {
+                    let px = client_x + popup.rect.0;
+                    let py = client_y + popup.rect.1;
+                    let pw = shm_buf.width.min(popup.rect.2.max(1) as u32);
+                    let ph = shm_buf.height.min(popup.rect.3.max(1) as u32);
+                    fb.draw_bevel_rect(px - 1, py - 1, pw as i32 + 2, ph as i32 + 2, true);
+                    fb.blit_shm_bytes(px, py, pw, ph, shm_buf.stride, pixels);
+                }
+            }
+        }
     }
 
     render_taskbar(fb, wm, clock_text, theme.taskbar_bg);
