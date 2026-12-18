@@ -188,13 +188,17 @@ impl Framebuffer {
         let mut writer = BufWriter::new(file);
         writeln!(writer, "P6\n{} {}\n255", self.width, self.height)?;
 
-        let mut rgb = Vec::with_capacity(self.pixels.len() * 3);
-        for &px in &self.pixels {
-            rgb.push(((px >> 16) & 0xFF) as u8);
-            rgb.push(((px >> 8) & 0xFF) as u8);
-            rgb.push((px & 0xFF) as u8);
+        let mut chunk = [0u8; 1024 * 3];
+        for pixels_chunk in self.pixels.chunks(1024) {
+            let mut n = 0;
+            for &px in pixels_chunk {
+                chunk[n] = ((px >> 16) & 0xFF) as u8;
+                chunk[n + 1] = ((px >> 8) & 0xFF) as u8;
+                chunk[n + 2] = (px & 0xFF) as u8;
+                n += 3;
+            }
+            writer.write_all(&chunk[..n])?;
         }
-        writer.write_all(&rgb)?;
         writer.flush()?;
         drop(writer);
         std::fs::rename(&tmp_path, path)

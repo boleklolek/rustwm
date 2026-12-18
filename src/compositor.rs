@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 
+use crate::backend::ppm::DirtyRect;
 use crate::protocol::data_device::{
     ClipboardState, DataDeviceAction, send_data_device_clear_selection,
     send_data_device_offer_and_selection, send_data_source_cancelled, send_data_source_send,
@@ -11,8 +12,10 @@ use crate::protocol::data_device::{
 use crate::protocol::seat::{send_keyboard_enter, send_keyboard_leave, send_keyboard_modifiers};
 use crate::protocol::xdg::send_toplevel_configure;
 use crate::protocol::{ClientState, ObjectKind};
+use crate::wm::layout::{BORDER_WIDTH, TITLEBAR_HEIGHT, maximized_window_rect};
 use crate::wm::{
-    RESIZE_BOTTOM, RESIZE_LEFT, RESIZE_RIGHT, RESIZE_TOP, WindowManager, WmAction,
+    RESIZE_BOTTOM, RESIZE_LEFT, RESIZE_RIGHT, RESIZE_TOP, Window, WindowManager, WindowState,
+    WmAction,
 };
 
 #[derive(Clone, Copy)]
@@ -33,18 +36,55 @@ pub enum DragMode {
         orig_y: i32,
         orig_w: i32,
         orig_h: i32,
+        last_sent_w: i32,
+        last_sent_h: i32,
+        last_configure_ms: u32,
     },
 }
 
+/// Devuelve el rectángulo completo (marco SSD incluido) de una ventana.
+pub fn window_frame_rect(win: &Window, screen_w: i32, screen_h: i32) -> DirtyRect {
+    let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
+        maximized_window_rect(screen_w, screen_h)
+    } else {
+        (win.x, win.y, win.width as i32, win.height as i32)
+    };
+    DirtyRect {
+        x: wx,
+        y: wy,
+        w: cw + BORDER_WIDTH * 2,
+        h: ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2,
+    }
+}
+
+/// Acumula `rect` en `damage` usando unión rectangular.
+pub fn add_damage(damage: &mut Option<DirtyRect>, rect: DirtyRect) {
+    *damage = Some(match *damage {
+        Some(prev) => prev.union(rect),
+        None => rect,
+    });
+}
+
 /// Aplica el desplazamiento del puntero sobre una operación de mover o redimensionar.
+/// Retorna el `DirtyRect` cubriendo la posición anterior y la nueva.
 pub fn apply_drag_motion(
-    drag: DragMode,
+    drag: &mut DragMode,
     cursor_x: i32,
     cursor_y: i32,
+    now_ms: u32,
     wm: &mut WindowManager,
     streams: &HashMap<u64, UnixStream>,
     clients: &mut HashMap<u64, ClientState>,
-) {
+) -> Option<DirtyRect> {
+    let win_id = match *drag {
+        DragMode::Move { id, .. } | DragMode::Resize { id, .. } => id,
+    };
+    let old_rect = wm
+        .windows
+        .iter()
+        .find(|w| w.id == win_id)
+        .map(|w| window_frame_rect(w, wm.screen_w, wm.screen_h));
+
     match drag {
         DragMode::Move {
             id: win_id,
@@ -54,9 +94,9 @@ pub fn apply_drag_motion(
             orig_y: oy,
         } => {
             wm.apply_action(WmAction::Move {
-                id: win_id,
-                x: ox + (cursor_x - sx),
-                y: oy + (cursor_y - sy),
+                id: *win_id,
+                x: *ox + (cursor_x - *sx),
+                y: *oy + (cursor_y - *sy),
             });
         }
         DragMode::Resize {
@@ -68,36 +108,41 @@ pub fn apply_drag_motion(
             orig_y,
             orig_w,
             orig_h,
+            last_sent_w,
+            last_sent_h,
+            last_configure_ms,
         } => {
-            let dx = cursor_x - start_cx;
-            let dy = cursor_y - start_cy;
-            let mut new_x = orig_x;
-            let mut new_y = orig_y;
-            let mut new_w = orig_w;
-            let mut new_h = orig_h;
-            if edges & RESIZE_RIGHT != 0 {
-                new_w = (orig_w + dx).max(160);
-            } else if edges & RESIZE_LEFT != 0 {
-                new_w = (orig_w - dx).max(160);
-                new_x = orig_x + (orig_w - new_w);
+            let dx = cursor_x - *start_cx;
+            let dy = cursor_y - *start_cy;
+            let mut new_x = *orig_x;
+            let mut new_y = *orig_y;
+            let mut new_w = *orig_w;
+            let mut new_h = *orig_h;
+            if *edges & RESIZE_RIGHT != 0 {
+                new_w = (*orig_w + dx).max(160);
+            } else if *edges & RESIZE_LEFT != 0 {
+                new_w = (*orig_w - dx).max(160);
+                new_x = *orig_x + (*orig_w - new_w);
             }
-            if edges & RESIZE_BOTTOM != 0 {
-                new_h = (orig_h + dy).max(100);
-            } else if edges & RESIZE_TOP != 0 {
-                new_h = (orig_h - dy).max(100);
-                new_y = orig_y + (orig_h - new_h);
+            if *edges & RESIZE_BOTTOM != 0 {
+                new_h = (*orig_h + dy).max(100);
+            } else if *edges & RESIZE_TOP != 0 {
+                new_h = (*orig_h - dy).max(100);
+                new_y = *orig_y + (*orig_h - new_h);
             }
             wm.apply_action(WmAction::Move {
-                id: win_id,
+                id: *win_id,
                 x: new_x,
                 y: new_y,
             });
             wm.apply_action(WmAction::Resize {
-                id: win_id,
+                id: *win_id,
                 width: new_w as u32,
                 height: new_h as u32,
             });
-            if let Some(win) = wm.windows.iter().find(|w| w.id == win_id)
+            if (new_w != *last_sent_w || new_h != *last_sent_h)
+                && now_ms.wrapping_sub(*last_configure_ms) >= 16
+                && let Some(win) = wm.windows.iter().find(|w| w.id == *win_id)
                 && let (Some(stream), Some(client)) =
                     (streams.get(&win.client_id), clients.get_mut(&win.client_id))
             {
@@ -111,8 +156,52 @@ pub fn apply_drag_motion(
                     new_h,
                     false,
                 );
+                *last_sent_w = new_w;
+                *last_sent_h = new_h;
+                *last_configure_ms = now_ms;
             }
         }
+    }
+
+    let new_rect = wm
+        .windows
+        .iter()
+        .find(|w| w.id == win_id)
+        .map(|w| window_frame_rect(w, wm.screen_w, wm.screen_h));
+    match (old_rect, new_rect) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Envía el `configure` final al soltar el borde tras un redimensionamiento si quedó pendiente.
+pub fn finish_resize_configure(
+    drag: DragMode,
+    wm: &WindowManager,
+    streams: &HashMap<u64, UnixStream>,
+    clients: &mut HashMap<u64, ClientState>,
+) {
+    if let DragMode::Resize {
+        id,
+        last_sent_w,
+        last_sent_h,
+        ..
+    } = drag
+        && let Some(win) = wm.windows.iter().find(|w| w.id == id)
+        && (win.width as i32 != last_sent_w || win.height as i32 != last_sent_h)
+        && let (Some(stream), Some(client)) =
+            (streams.get(&win.client_id), clients.get_mut(&win.client_id))
+    {
+        let serial = client.xdg.next_serial();
+        let _ = send_toplevel_configure(
+            stream,
+            win.xdg_surface_id,
+            win.toplevel_id,
+            serial,
+            win.width as i32,
+            win.height as i32,
+            false,
+        );
     }
 }
 
@@ -244,6 +333,71 @@ pub fn sync_keyboard_focus(
         for &kid in &new_client.keyboard_ids {
             let _ = send_keyboard_enter(new_stream, kid, serial, new_sid);
             let _ = send_keyboard_modifiers(new_stream, kid, serial, mods_depressed, 0, mods_locked, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_move_returns_union_damage_and_resize_throttles_configure() {
+        let mut wm = WindowManager::default();
+        let win_id = wm.create_window(1, 10, 15, 20);
+        let streams = HashMap::new();
+        let mut clients = HashMap::new();
+        clients.insert(1, ClientState::new(1));
+
+        let mut move_drag = DragMode::Move {
+            id: win_id,
+            start_cx: 100,
+            start_cy: 100,
+            orig_x: 40,
+            orig_y: 40,
+        };
+        let damage = apply_drag_motion(
+            &mut move_drag,
+            130,
+            120,
+            10,
+            &mut wm,
+            &streams,
+            &mut clients,
+        )
+        .unwrap();
+        assert_eq!(wm.windows[0].x, 70);
+        assert_eq!(wm.windows[0].y, 60);
+        // Unión de (40,40,646,508) y (70,60,646,508) = (40,40,676,528)
+        assert_eq!(damage, DirtyRect { x: 40, y: 40, w: 676, h: 528 });
+
+        let mut resize_drag = DragMode::Resize {
+            id: win_id,
+            edges: RESIZE_RIGHT | RESIZE_BOTTOM,
+            start_cx: 685,
+            start_cy: 547,
+            orig_x: 70,
+            orig_y: 60,
+            orig_w: 640,
+            orig_h: 480,
+            last_sent_w: 640,
+            last_sent_h: 480,
+            last_configure_ms: 100,
+        };
+        // A los 105ms (<16ms), se actualiza tamaño pero no se dispara configure todavía
+        apply_drag_motion(
+            &mut resize_drag,
+            705,
+            567,
+            105,
+            &mut wm,
+            &streams,
+            &mut clients,
+        );
+        assert_eq!(wm.windows[0].width, 660);
+        assert_eq!(wm.windows[0].height, 500);
+        if let DragMode::Resize { last_sent_w, .. } = resize_drag {
+            assert_eq!(last_sent_w, 640);
         }
     }
 }

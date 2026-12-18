@@ -22,8 +22,8 @@ use backend::evdev::{BTN_LEFT, EvdevManager, InputAction};
 use backend::ppm::{DirtyRect, Framebuffer, draw_text_5x7, render_frame};
 use panel::{current_clock_hhmm, ms_until_next_minute};
 use compositor::{
-    DragMode, apply_drag_motion, process_data_actions, send_clipboard_to_client,
-    sync_keyboard_focus,
+    DragMode, add_damage, apply_drag_motion, finish_resize_configure, process_data_actions,
+    send_clipboard_to_client, sync_keyboard_focus, window_frame_rect,
 };
 use protocol::ClientState;
 use protocol::data_device::ClipboardState;
@@ -373,7 +373,7 @@ fn main() -> io::Result<()> {
             }
         }
 
-        let mut frame_dirty = false;
+        let mut frame_damage: Option<DirtyRect> = None;
         let mut cursor_dirty = false;
         let mut to_remove = Vec::new();
 
@@ -381,7 +381,15 @@ fn main() -> io::Result<()> {
             let now_clock = current_clock_hhmm();
             if now_clock != last_clock {
                 last_clock = now_clock;
-                frame_dirty = true;
+                add_damage(
+                    &mut frame_damage,
+                    DirtyRect {
+                        x: 0,
+                        y: fb_h as i32 - wm::layout::TASKBAR_HEIGHT,
+                        w: fb_w as i32,
+                        h: wm::layout::TASKBAR_HEIGHT,
+                    },
+                );
             }
         }
 
@@ -397,7 +405,19 @@ fn main() -> io::Result<()> {
                 let (disconnected, dirty) =
                     process_client_socket(stream, client, &mut wm, &mut recv_buf, quiet);
                 if dirty {
-                    frame_dirty = true;
+                    let mut client_rect: Option<DirtyRect> = None;
+                    for win in &wm.windows {
+                        if win.client_id == cid && win.workspace == wm.active_workspace {
+                            add_damage(
+                                &mut client_rect,
+                                window_frame_rect(win, fb_w as i32, fb_h as i32),
+                            );
+                        }
+                    }
+                    add_damage(
+                        &mut frame_damage,
+                        client_rect.unwrap_or_else(|| DirtyRect::full(fb_w, fb_h)),
+                    );
                 }
                 if disconnected {
                     to_remove.push(cid);
@@ -452,16 +472,20 @@ fn main() -> io::Result<()> {
                             cursor_x = (cursor_x + dx).clamp(0, fb_w as i32 - 1);
                             cursor_y = (cursor_y + dy).clamp(0, fb_h as i32 - 1);
 
-                            if let Some(drag) = dragging {
-                                apply_drag_motion(
+                            if let Some(ref mut drag) = dragging {
+                                if let Some(rect) = apply_drag_motion(
                                     drag,
                                     cursor_x,
                                     cursor_y,
+                                    time_ms,
                                     &mut wm,
                                     &streams,
                                     &mut clients,
-                                );
-                                frame_dirty = true;
+                                ) {
+                                    add_damage(&mut frame_damage, rect);
+                                } else {
+                                    add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                                }
                             } else if let Some(HitTarget::ClientArea {
                                 id,
                                 surface_x,
@@ -534,6 +558,9 @@ fn main() -> io::Result<()> {
                                                     orig_y: win.y,
                                                     orig_w: win.width as i32,
                                                     orig_h: win.height as i32,
+                                                    last_sent_w: win.width as i32,
+                                                    last_sent_h: win.height as i32,
+                                                    last_configure_ms: 0,
                                                 });
                                             }
                                         }
@@ -546,7 +573,10 @@ fn main() -> io::Result<()> {
                                         fb_h as i32,
                                     ) {
                                         ClickEffect::Redraw => {
-                                            frame_dirty = true;
+                                            add_damage(
+                                                &mut frame_damage,
+                                                DirtyRect::full(fb_w, fb_h),
+                                            );
                                         }
                                         ClickEffect::CloseWindow {
                                             client_id,
@@ -560,7 +590,10 @@ fn main() -> io::Result<()> {
                                             if already_requested || !send_ok {
                                                 pending_close.remove(&key);
                                                 wm.remove_by_toplevel(client_id, toplevel_id);
-                                                frame_dirty = true;
+                                                add_damage(
+                                                    &mut frame_damage,
+                                                    DirtyRect::full(fb_w, fb_h),
+                                                );
                                             }
                                         }
                                         ClickEffect::ConfigureWindow {
@@ -585,19 +618,30 @@ fn main() -> io::Result<()> {
                                                     maximized,
                                                 );
                                             }
-                                            frame_dirty = true;
+                                            add_damage(
+                                                &mut frame_damage,
+                                                DirtyRect::full(fb_w, fb_h),
+                                            );
                                         }
                                         ClickEffect::LaunchApp(app) => {
                                             spawn_wayland_app(&app, socket_name);
-                                            frame_dirty = true;
+                                            add_damage(
+                                                &mut frame_damage,
+                                                DirtyRect::full(fb_w, fb_h),
+                                            );
                                         }
                                         ClickEffect::ExitSession => {
                                             RUNNING.store(false, Ordering::SeqCst);
                                         }
                                         ClickEffect::None => {}
                                     }
-                                } else {
-                                    dragging = None;
+                                } else if let Some(prev_drag) = dragging.take() {
+                                    finish_resize_configure(
+                                        prev_drag,
+                                        &wm,
+                                        &streams,
+                                        &mut clients,
+                                    );
                                 }
                             }
 
@@ -646,7 +690,7 @@ fn main() -> io::Result<()> {
                                         });
                                     }
                                     wm.switch_workspace(ws);
-                                    frame_dirty = true;
+                                    add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
                                 _ => {}
                             }
@@ -713,12 +757,12 @@ fn main() -> io::Result<()> {
                 clipboard = ClipboardState::default();
             }
             if wm.remove_client(cid) {
-                frame_dirty = true;
+                add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
             }
         }
 
-        if frame_dirty || cursor_dirty {
-            if frame_dirty {
+        if frame_damage.is_some() || cursor_dirty {
+            if let Some(damage) = frame_damage {
                 let events = wm.drain_events();
                 dispatch_events(script_runtime.as_mut(), &mut wm, &events);
                 if wm.exit_requested {
@@ -755,7 +799,6 @@ fn main() -> io::Result<()> {
                 last_clock = current_clock_hhmm();
                 let theme = script_runtime.theme();
                 render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
-                let damage = DirtyRect::full(fb_w, fb_h);
 
                 if let Some(drm) = drm_output.as_mut() {
                     drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
