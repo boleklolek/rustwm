@@ -252,7 +252,8 @@ fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
     let use_drm = args.iter().any(|a| a == "--drm");
     let quiet = args.iter().any(|a| a == "--quiet");
-    let script_path = args
+    let no_script = args.iter().any(|a| a == "--no-script");
+    let explicit_script = args
         .windows(2)
         .find(|w| w[0] == "--script")
         .map(|w| PathBuf::from(&w[1]));
@@ -260,7 +261,14 @@ fn main() -> io::Result<()> {
         .windows(2)
         .find(|w| w[0] == "--rustrix")
         .map(|w| PathBuf::from(&w[1]))
-        .unwrap_or_else(|| PathBuf::from("../rustix/target/release/librustrix.so"));
+        .unwrap_or_else(|| {
+            let local = PathBuf::from("../rustix/target/release/librustrix.so");
+            if local.exists() {
+                local
+            } else {
+                PathBuf::from("/usr/local/lib/librustrix.so")
+            }
+        });
 
     let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     let socket_name = "wayland-9";
@@ -313,11 +321,36 @@ fn main() -> io::Result<()> {
 
     let mut wm = WindowManager::default();
     wm.set_screen_size(fb_w as i32, fb_h as i32);
-    let mut script_runtime: Box<dyn ScriptRuntime> = if let Some(ref script) = script_path {
+    let mut script_runtime: Box<dyn ScriptRuntime> = if let Some(ref script) = explicit_script {
         let mut rt = RustrixRuntime::load(&rustrix_lib_path)?;
         rt.eval_file(script)?;
         println!("Motor JS rustrix cargado con: {:?}", script);
         Box::new(rt)
+    } else if !no_script && rustrix_lib_path.exists() {
+        let default_script = PathBuf::from("scripts/wm.js");
+        let user_script = env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".config/rustwm/wm.js"));
+        let auto_script = user_script
+            .filter(|p| p.exists())
+            .or_else(|| default_script.exists().then_some(default_script));
+        if let Some(script) = auto_script {
+            match RustrixRuntime::load(&rustrix_lib_path).and_then(|mut rt| {
+                rt.eval_file(&script)?;
+                Ok(rt)
+            }) {
+                Ok(rt) => {
+                    println!("Motor JS rustrix auto-cargado con: {:?}", script);
+                    Box::new(rt)
+                }
+                Err(err) => {
+                    eprintln!("[!] No se pudo auto-cargar rustrix ({:?}): {err}", script);
+                    Box::new(NoopScriptRuntime)
+                }
+            }
+        } else {
+            Box::new(NoopScriptRuntime)
+        }
     } else {
         Box::new(NoopScriptRuntime)
     };

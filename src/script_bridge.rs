@@ -177,6 +177,51 @@ unsafe extern "C" fn js_wm_restore(
     unsafe { js_wm_single_id(ctx, argc, argv, userdata, 3) }
 }
 
+unsafe extern "C" fn js_wm_switch_workspace(
+    _ctx: *mut c_void,
+    argc: c_int,
+    argv: *const *const c_void,
+    userdata: *mut c_void,
+) -> *mut c_void {
+    if userdata.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `userdata` es un `Box<ScriptHostState>` vivo mientras exista `RustrixRuntime`.
+    let host = unsafe { &mut *(userdata as *mut ScriptHostState) };
+    if let Some(ws) = unsafe { host.arg_i32(argc, argv, 0) }
+        && ws >= 0
+    {
+        host.queued_actions
+            .push(WmAction::SwitchWorkspace(ws as usize));
+    }
+    unsafe { (host.fn_value_undefined)() }
+}
+
+unsafe extern "C" fn js_wm_move_to_workspace(
+    _ctx: *mut c_void,
+    argc: c_int,
+    argv: *const *const c_void,
+    userdata: *mut c_void,
+) -> *mut c_void {
+    if userdata.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `userdata` es un `Box<ScriptHostState>` vivo mientras exista `RustrixRuntime`.
+    let host = unsafe { &mut *(userdata as *mut ScriptHostState) };
+    if let (Some(id), Some(ws)) = (
+        unsafe { host.arg_i32(argc, argv, 0) },
+        unsafe { host.arg_i32(argc, argv, 1) },
+    ) && id > 0
+        && ws >= 0
+    {
+        host.queued_actions.push(WmAction::MoveWindowToWorkspace {
+            id: id as u32,
+            workspace: ws as usize,
+        });
+    }
+    unsafe { (host.fn_value_undefined)() }
+}
+
 unsafe extern "C" fn js_wm_move(
     _ctx: *mut c_void,
     argc: c_int,
@@ -378,6 +423,8 @@ impl RustrixRuntime {
                 (b"wm_restore\0", js_wm_restore),
                 (b"wm_move\0", js_wm_move),
                 (b"wm_resize\0", js_wm_resize),
+                (b"wm_switch_workspace\0", js_wm_switch_workspace),
+                (b"wm_move_to_workspace\0", js_wm_move_to_workspace),
                 (b"wm_spawn\0", js_wm_spawn),
                 (b"wm_exit\0", js_wm_exit),
                 (b"wm_set_theme\0", js_wm_set_theme),
@@ -609,5 +656,35 @@ mod tests {
         assert_eq!(wm.windows[0].x, 120);
         assert_eq!(wm.windows[0].y, 80);
         assert_eq!(wm.windows[0].state, crate::wm::WindowState::Maximized);
+    }
+
+    #[test]
+    fn rustrix_workspace_functions_switch_and_move_windows() {
+        let lib_path = Path::new("/home/bolek/Proyectos/rustix/target/release/librustrix.so");
+        if !lib_path.exists() {
+            return;
+        }
+
+        let mut rt = RustrixRuntime::load(lib_path).expect("cargar librustrix.so");
+        rt.eval(
+            r#"
+            function on_wm_event(kind, id, title) {
+                if (kind === "created") {
+                    wm_move_to_workspace(id, 2);
+                    wm_switch_workspace(2);
+                }
+            }
+            "#,
+        )
+        .expect("evaluar reglas de workspace");
+
+        let mut wm = WindowManager::default();
+        let win_id = wm.create_window(1, 10, 15, 20);
+        let events = wm.drain_events();
+        dispatch_events(&mut rt, &mut wm, &events);
+
+        assert_eq!(wm.active_workspace, 2);
+        assert_eq!(wm.windows[0].workspace, 2);
+        assert_eq!(wm.focused_window, Some(win_id));
     }
 }

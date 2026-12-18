@@ -1,5 +1,6 @@
-// Reglas y tema de ejemplo para el compositor usando la API nativa de rustrix.
-// Uso: cargo run --release -- --script scripts/wm.js
+// Reglas, atajos y tema del compositor usando la API nativa de rustrix.
+// Se auto-carga si existe librustrix.so, o explícitamente con:
+//   cargo run --release -- --script scripts/wm.js
 
 wm_set_theme("#2B5868", "#1A4B8C", "#C0C0C0");
 
@@ -7,8 +8,12 @@ function on_wm_event(kind, id, title) {
     if (kind === "title" && title.indexOf("Información") !== -1) {
         wm_maximize(id);
     }
-    // Ejemplo de atajo (tecla F12 = 88 en evdev):
+    // F12 (evdev 88) abre terminal
     if (kind === "key" && id === 88) {
         wm_spawn("terminal");
+    }
+    // F1..F4 (evdev 59..62) cambian rápidamente al workspace 0..3
+    if (kind === "key" && id >= 59 && id <= 62) {
+        wm_switch_workspace(id - 59);
     }
 }
