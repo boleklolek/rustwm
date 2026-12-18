@@ -4,9 +4,17 @@
 //! permitiendo que el motor JS `rustrix` dispare comandos y hooks
 //! (reglas de ventanas, atajos, layouts) sin acoplarse al protocolo wire.
 
-use crate::script_bridge::WmEvent;
+pub mod layout;
 
-pub const WORKSPACE_COUNT: usize = 4;
+use crate::script_bridge::WmEvent;
+pub use layout::WORKSPACE_COUNT;
+use layout::{
+    BORDER_WIDTH, CLOCK_MIN_W, MENU_H, MENU_W, MENU_X, START_BTN_W, START_BTN_X,
+    TASKBAR_BTN_H, TASKBAR_BTN_Y_OFF, TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W,
+    TITLEBAR_HEIGHT, WIN_BTN_SIZE, WS_BTN_GAP, WS_BTN_W, maximized_window_rect,
+    taskbar_items_start_x, titlebar_buttons_x, workspace_switcher_width, workspace_switcher_x,
+};
+
 pub const RESIZE_TOP: u8 = 1;
 pub const RESIZE_BOTTOM: u8 = 2;
 pub const RESIZE_LEFT: u8 = 4;
@@ -402,49 +410,48 @@ impl WindowManager {
 
     /// Determina qué elemento de ventana o barra inferior está bajo `(x, y)`.
     pub fn hit_test(&self, x: i32, y: i32, screen_w: i32, screen_h: i32) -> Option<HitTarget> {
-        const TASKBAR_H: i32 = 28;
-        const BORDER: i32 = 3;
-        const TITLEBAR_H: i32 = 22;
-
         if self.menu_open {
-            let menu_y = screen_h - TASKBAR_H - 74;
-            if x >= 4 && x < 140 && y >= menu_y && y < screen_h - TASKBAR_H {
+            let menu_y = screen_h - TASKBAR_HEIGHT - MENU_H;
+            if x >= MENU_X && x < MENU_X + MENU_W && y >= menu_y && y < screen_h - TASKBAR_HEIGHT
+            {
                 let idx = ((y - menu_y) / 24).clamp(0, 2) as usize;
                 return Some(HitTarget::MenuItem(idx));
             }
         }
 
-        if y >= screen_h - TASKBAR_H {
-            if x >= 4 && x < 58 && y >= screen_h - 24 && y < screen_h - 4 {
+        if y >= screen_h - TASKBAR_HEIGHT {
+            let btn_top = screen_h - TASKBAR_HEIGHT + TASKBAR_BTN_Y_OFF;
+            let btn_bot = btn_top + TASKBAR_BTN_H;
+            if x >= START_BTN_X && x < START_BTN_X + START_BTN_W && y >= btn_top && y < btn_bot {
                 return Some(HitTarget::MenuButton);
             }
-            // Selector de workspaces a la izquierda del reloj (4 botones de 18x20, gap 2)
-            let ws_total_w = (WORKSPACE_COUNT as i32) * 18 + (WORKSPACE_COUNT as i32 - 1) * 2;
-            let ws_x0 = screen_w - 50 - 6 - ws_total_w;
-            if y >= screen_h - 24 && y < screen_h - 4 && x >= ws_x0 && x < ws_x0 + ws_total_w {
+            // Selector de workspaces a la izquierda del reloj
+            let ws_total_w = workspace_switcher_width(WORKSPACE_COUNT);
+            let ws_x0 = workspace_switcher_x(screen_w, CLOCK_MIN_W, WORKSPACE_COUNT);
+            let ws_step = WS_BTN_W + WS_BTN_GAP;
+            if y >= btn_top && y < btn_bot && x >= ws_x0 && x < ws_x0 + ws_total_w {
                 let rel = x - ws_x0;
-                if rel % 20 < 18 {
-                    let ws = (rel / 20) as usize;
+                if rel % ws_step < WS_BTN_W {
+                    let ws = (rel / ws_step) as usize;
                     if ws < WORKSPACE_COUNT {
                         return Some(HitTarget::WorkspaceButton(ws));
                     }
                 }
                 return None;
             }
-            let mut item_x = 4 + 54 + 6;
-            let item_w = 96;
+            let mut item_x = taskbar_items_start_x();
             let max_x = ws_x0 - 6;
             for win in &self.windows {
                 if win.workspace != self.active_workspace {
                     continue;
                 }
-                if item_x + item_w > max_x {
+                if item_x + TASKBAR_ITEM_W > max_x {
                     break;
                 }
-                if x >= item_x && x < item_x + item_w && y >= screen_h - 24 && y < screen_h - 4 {
+                if x >= item_x && x < item_x + TASKBAR_ITEM_W && y >= btn_top && y < btn_bot {
                     return Some(HitTarget::TaskbarWindow(win.id));
                 }
-                item_x += item_w + 4;
+                item_x += TASKBAR_ITEM_W + TASKBAR_ITEM_GAP;
             }
             return None;
         }
@@ -454,13 +461,13 @@ impl WindowManager {
                 continue;
             }
             let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-                (0, 0, screen_w - BORDER * 2, screen_h - TASKBAR_H - TITLEBAR_H - BORDER * 2)
+                maximized_window_rect(screen_w, screen_h)
             } else {
                 (win.x, win.y, win.width as i32, win.height as i32)
             };
 
-            let fw = cw + BORDER * 2;
-            let fh = ch + TITLEBAR_H + BORDER * 2;
+            let fw = cw + BORDER_WIDTH * 2;
+            let fh = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
             if x < wx || x >= wx + fw || y < wy || y >= wy + fh {
                 continue;
             }
@@ -474,7 +481,7 @@ impl WindowManager {
                 } else if x >= wx + fw - GRAB {
                     edges |= RESIZE_RIGHT;
                 }
-                if y < wy + BORDER {
+                if y < wy + BORDER_WIDTH {
                     edges |= RESIZE_TOP;
                 } else if y >= wy + fh - GRAB {
                     edges |= RESIZE_BOTTOM;
@@ -484,31 +491,27 @@ impl WindowManager {
                 }
             }
 
-            let tb_x = wx + BORDER;
-            let tb_y = wy + BORDER;
-            if y >= tb_y && y < tb_y + TITLEBAR_H {
-                let btn_size = 16;
-                let btn_y = tb_y + 3;
-                let close_x = tb_x + cw - btn_size - 3;
-                let max_x = close_x - btn_size - 2;
-                let min_x = max_x - btn_size - 2;
+            let tb_x = wx + BORDER_WIDTH;
+            let tb_y = wy + BORDER_WIDTH;
+            if y >= tb_y && y < tb_y + TITLEBAR_HEIGHT {
+                let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
 
-                if y >= btn_y && y < btn_y + btn_size {
-                    if x >= close_x && x < close_x + btn_size {
+                if y >= btn_y && y < btn_y + WIN_BTN_SIZE {
+                    if x >= close_x && x < close_x + WIN_BTN_SIZE {
                         return Some(HitTarget::CloseButton(win.id));
                     }
-                    if x >= max_x && x < max_x + btn_size {
+                    if x >= max_x && x < max_x + WIN_BTN_SIZE {
                         return Some(HitTarget::MaximizeButton(win.id));
                     }
-                    if x >= min_x && x < min_x + btn_size {
+                    if x >= min_x && x < min_x + WIN_BTN_SIZE {
                         return Some(HitTarget::MinimizeButton(win.id));
                     }
                 }
                 return Some(HitTarget::Titlebar(win.id));
             }
 
-            let client_x = wx + BORDER;
-            let client_y = wy + BORDER + TITLEBAR_H;
+            let client_x = wx + BORDER_WIDTH;
+            let client_y = wy + BORDER_WIDTH + TITLEBAR_HEIGHT;
             return Some(HitTarget::ClientArea {
                 id: win.id,
                 surface_x: x - client_x,

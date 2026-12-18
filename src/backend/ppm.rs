@@ -10,10 +10,10 @@ use std::path::Path;
 
 use crate::panel::render_taskbar;
 use crate::protocol::ClientState;
+use crate::wm::layout::{
+    BORDER_WIDTH, TITLEBAR_HEIGHT, WIN_BTN_SIZE, maximized_window_rect, titlebar_buttons_x,
+};
 use crate::wm::{WindowManager, WindowState};
-
-pub const TITLEBAR_HEIGHT: i32 = 22;
-pub const BORDER_WIDTH: i32 = 3;
 
 /// Rectángulo de región sucia (*damage tracking*) para evitar copias completas de pantalla.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,12 +236,7 @@ pub fn render_frame(
 
         let focused = wm.focused_window == Some(win.id);
         let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-            (
-                0,
-                0,
-                fb.width as i32 - BORDER_WIDTH * 2,
-                fb.height as i32 - 28 - TITLEBAR_HEIGHT - BORDER_WIDTH * 2,
-            )
+            maximized_window_rect(fb.width as i32, fb.height as i32)
         } else {
             (win.x, win.y, win.width as i32, win.height as i32)
         };
@@ -265,15 +260,11 @@ pub fn render_frame(
         draw_text_5x7(fb, tb_x + 6, tb_y + 7, &win.title, 0xFFFF_FFFF);
 
         // Botones de ventana: minimizar, maximizar, cerrar (derecha)
-        let btn_size = 16;
-        let btn_y = tb_y + 3;
-        let close_x = tb_x + cw - btn_size - 3;
-        let max_x = close_x - btn_size - 2;
-        let min_x = max_x - btn_size - 2;
+        let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
 
         for (bx, sym) in [(min_x, "_"), (max_x, "O"), (close_x, "X")] {
-            fb.fill_rect(bx, btn_y, btn_size, btn_size, 0xFFC0_C0C0);
-            fb.draw_bevel_rect(bx, btn_y, btn_size, btn_size, true);
+            fb.fill_rect(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
+            fb.draw_bevel_rect(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, true);
             draw_text_5x7(fb, bx + 5, btn_y + 5, sym, 0xFF10_1010);
         }
 

@@ -3,9 +3,12 @@
 //! Muestra botón de inicio, lista de ventanas activas/minimizadas y reloj.
 
 use crate::backend::ppm::{Framebuffer, draw_text_5x7};
-use crate::wm::{WORKSPACE_COUNT, WindowManager};
-
-pub const TASKBAR_HEIGHT: i32 = 28;
+use crate::wm::WindowManager;
+use crate::wm::layout::{
+    CLOCK_MIN_W, MENU_H, MENU_W, MENU_X, START_BTN_W, START_BTN_X, TASKBAR_BTN_H,
+    TASKBAR_BTN_Y_OFF, TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W, WORKSPACE_COUNT,
+    WS_BTN_GAP, WS_BTN_W, taskbar_items_start_x, workspace_switcher_x,
+};
 
 #[repr(C)]
 struct LibcTm {
@@ -95,65 +98,78 @@ pub fn render_taskbar(fb: &mut Framebuffer, wm: &WindowManager, clock_text: &str
     fb.fill_rect(0, y, w, 1, 0xFFF2_F2F2);
 
     // Botón de inicio
-    let start_w = 54;
-    fb.fill_rect(4, y + 4, start_w, 20, 0xFFC8_C8C8);
-    fb.draw_bevel_rect(4, y + 4, start_w, 20, !wm.menu_open);
-    draw_text_5x7(fb, 14, y + 11, "Menu", 0xFF10_1010);
+    fb.fill_rect(
+        START_BTN_X,
+        y + TASKBAR_BTN_Y_OFF,
+        START_BTN_W,
+        TASKBAR_BTN_H,
+        0xFFC8_C8C8,
+    );
+    fb.draw_bevel_rect(
+        START_BTN_X,
+        y + TASKBAR_BTN_Y_OFF,
+        START_BTN_W,
+        TASKBAR_BTN_H,
+        !wm.menu_open,
+    );
+    draw_text_5x7(fb, START_BTN_X + 10, y + 11, "Menu", 0xFF10_1010);
 
     if wm.menu_open {
-        let menu_w = 136;
-        let menu_h = 74;
-        let menu_x = 4;
-        let menu_y = y - menu_h;
-        fb.fill_rect(menu_x, menu_y, menu_w, menu_h, 0xFFC8_C8C8);
-        fb.draw_bevel_rect(menu_x, menu_y, menu_w, menu_h, true);
+        let menu_y = y - MENU_H;
+        fb.fill_rect(MENU_X, menu_y, MENU_W, MENU_H, 0xFFC8_C8C8);
+        fb.draw_bevel_rect(MENU_X, menu_y, MENU_W, MENU_H, true);
         for (idx, label) in ["Terminal", "Minimizar", "Cerrar"].iter().enumerate() {
             let iy = menu_y + 8 + (idx as i32) * 22;
-            draw_text_5x7(fb, menu_x + 12, iy, label, 0xFF10_1010);
+            draw_text_5x7(fb, MENU_X + 12, iy, label, 0xFF10_1010);
         }
     }
 
     // Caja de reloj a la derecha
-    let clock_w = (clock_text.len() as i32 * 6 + 12).max(46);
+    let clock_w = (clock_text.len() as i32 * 6 + 12).max(CLOCK_MIN_W);
     let clock_x = w - clock_w - 4;
-    fb.fill_rect(clock_x, y + 4, clock_w, 20, 0xFFB0_B0B0);
-    fb.draw_bevel_rect(clock_x, y + 4, clock_w, 20, false);
+    fb.fill_rect(clock_x, y + TASKBAR_BTN_Y_OFF, clock_w, TASKBAR_BTN_H, 0xFFB0_B0B0);
+    fb.draw_bevel_rect(clock_x, y + TASKBAR_BTN_Y_OFF, clock_w, TASKBAR_BTN_H, false);
     draw_text_5x7(fb, clock_x + 6, y + 11, clock_text, 0xFF10_1010);
 
     // Selector de workspaces (1..4) a la izquierda del reloj
-    let ws_total_w = (WORKSPACE_COUNT as i32) * 18 + (WORKSPACE_COUNT as i32 - 1) * 2;
-    let ws_x0 = clock_x - 6 - ws_total_w;
+    let ws_x0 = workspace_switcher_x(w, clock_w, WORKSPACE_COUNT);
+    let ws_step = WS_BTN_W + WS_BTN_GAP;
     for ws in 0..WORKSPACE_COUNT {
-        let bx = ws_x0 + (ws as i32) * 20;
+        let bx = ws_x0 + (ws as i32) * ws_step;
         let active = wm.active_workspace == ws;
         let bg = if active { 0xFFD8_D8D8 } else { 0xFFB8_B8B8 };
-        fb.fill_rect(bx, y + 4, 18, 20, bg);
-        fb.draw_bevel_rect(bx, y + 4, 18, 20, !active);
+        fb.fill_rect(bx, y + TASKBAR_BTN_Y_OFF, WS_BTN_W, TASKBAR_BTN_H, bg);
+        fb.draw_bevel_rect(bx, y + TASKBAR_BTN_Y_OFF, WS_BTN_W, TASKBAR_BTN_H, !active);
         let label = (ws + 1).to_string();
         draw_text_5x7(fb, bx + 6, y + 11, &label, 0xFF10_1010);
     }
 
     // Lista de ventanas del workspace activo entre el botón Menu y los workspaces
-    let mut item_x = 4 + start_w + 6;
+    let mut item_x = taskbar_items_start_x();
     let max_x = ws_x0 - 6;
-    let item_w = 96;
 
     for win in &wm.windows {
         if win.workspace != wm.active_workspace {
             continue;
         }
-        if item_x + item_w > max_x {
+        if item_x + TASKBAR_ITEM_W > max_x {
             break;
         }
         let focused = wm.focused_window == Some(win.id);
         let bg = if focused { 0xFFD8_D8D8 } else { 0xFFB8_B8B8 };
 
-        fb.fill_rect(item_x, y + 4, item_w, 20, bg);
-        fb.draw_bevel_rect(item_x, y + 4, item_w, 20, !focused);
+        fb.fill_rect(item_x, y + TASKBAR_BTN_Y_OFF, TASKBAR_ITEM_W, TASKBAR_BTN_H, bg);
+        fb.draw_bevel_rect(
+            item_x,
+            y + TASKBAR_BTN_Y_OFF,
+            TASKBAR_ITEM_W,
+            TASKBAR_BTN_H,
+            !focused,
+        );
 
         let label: String = win.title.chars().take(13).collect();
         draw_text_5x7(fb, item_x + 6, y + 11, &label, 0xFF10_1010);
 
-        item_x += item_w + 4;
+        item_x += TASKBAR_ITEM_W + TASKBAR_ITEM_GAP;
     }
 }

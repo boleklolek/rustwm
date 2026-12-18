@@ -1,4 +1,5 @@
 mod backend;
+mod compositor;
 mod panel;
 mod protocol;
 mod script_bridge;
@@ -20,43 +21,20 @@ use backend::drm::DrmOutput;
 use backend::evdev::{BTN_LEFT, EvdevManager, InputAction};
 use backend::ppm::{DirtyRect, Framebuffer, draw_text_5x7, render_frame};
 use panel::{current_clock_hhmm, ms_until_next_minute};
-use protocol::data_device::{
-    ClipboardState, DataDeviceAction, send_data_device_clear_selection,
-    send_data_device_offer_and_selection, send_data_source_cancelled, send_data_source_send,
+use compositor::{
+    DragMode, apply_drag_motion, process_data_actions, send_clipboard_to_client,
+    sync_keyboard_focus,
 };
-use protocol::{ClientState, ObjectKind};
+use protocol::ClientState;
+use protocol::data_device::ClipboardState;
 use protocol::seat::{
-    send_keyboard_enter, send_keyboard_key, send_keyboard_leave, send_keyboard_modifiers,
-    send_pointer_button, send_pointer_enter, send_pointer_leave, send_pointer_motion,
+    send_keyboard_key, send_keyboard_modifiers, send_pointer_button, send_pointer_enter,
+    send_pointer_leave, send_pointer_motion,
 };
 use protocol::xdg::{send_toplevel_close, send_toplevel_configure};
 use script_bridge::{NoopScriptRuntime, RustrixRuntime, ScriptRuntime, WmEvent, dispatch_events};
 use wire::{WaylandMessage, recv_msg};
-use wm::{
-    ClickEffect, HitTarget, RESIZE_BOTTOM, RESIZE_LEFT, RESIZE_RIGHT, RESIZE_TOP, WindowManager,
-    WmAction,
-};
-
-#[derive(Clone, Copy)]
-enum DragMode {
-    Move {
-        id: u32,
-        start_cx: i32,
-        start_cy: i32,
-        orig_x: i32,
-        orig_y: i32,
-    },
-    Resize {
-        id: u32,
-        edges: u8,
-        start_cx: i32,
-        start_cy: i32,
-        orig_x: i32,
-        orig_y: i32,
-        orig_w: i32,
-        orig_h: i32,
-    },
-}
+use wm::{ClickEffect, HitTarget, WindowManager, WmAction};
 
 fn spawn_wayland_app(cmd: &str, socket_name: &str) {
     let candidates: &[&str] = if cmd == "terminal" {
@@ -171,81 +149,6 @@ fn process_client_socket(
     }
 
     (disconnected, dirty)
-}
-
-fn send_clipboard_to_client(
-    cid: u64,
-    clipboard: &ClipboardState,
-    streams: &HashMap<u64, UnixStream>,
-    clients: &mut HashMap<u64, ClientState>,
-) {
-    let Some(stream) = streams.get(&cid) else {
-        return;
-    };
-    let Some(client) = clients.get_mut(&cid) else {
-        return;
-    };
-    let dev_ids = client.data_device_ids.clone();
-    if let (Some(owner_cid), Some(source_id)) = (clipboard.owner_client_id, clipboard.source_id)
-        && !clipboard.mime_types.is_empty()
-    {
-        for dev_id in dev_ids {
-            let offer_id = client.alloc_server_id();
-            client.objects.insert(offer_id, ObjectKind::DataOffer);
-            client.data_offers.insert(offer_id, (owner_cid, source_id));
-            let _ = send_data_device_offer_and_selection(
-                stream,
-                dev_id,
-                offer_id,
-                &clipboard.mime_types,
-            );
-        }
-    } else {
-        for dev_id in dev_ids {
-            let _ = send_data_device_clear_selection(stream, dev_id);
-        }
-    }
-}
-
-fn sync_keyboard_focus(
-    wm: &WindowManager,
-    streams: &HashMap<u64, UnixStream>,
-    clients: &HashMap<u64, ClientState>,
-    keyboard_focused_surface: &mut Option<(u64, u32)>,
-    input_serial: &mut u32,
-    mods_depressed: u32,
-    mods_locked: u32,
-) {
-    let desired = wm
-        .focused_window
-        .and_then(|fid| wm.windows.iter().find(|w| w.id == fid))
-        .map(|w| (w.client_id, w.surface_id));
-
-    if *keyboard_focused_surface == desired {
-        return;
-    }
-
-    if let Some((old_cid, old_sid)) = *keyboard_focused_surface
-        && let (Some(old_stream), Some(old_client)) = (streams.get(&old_cid), clients.get(&old_cid))
-    {
-        *input_serial += 1;
-        for &kid in &old_client.keyboard_ids {
-            let _ = send_keyboard_leave(old_stream, kid, *input_serial, old_sid);
-        }
-    }
-
-    *keyboard_focused_surface = desired;
-
-    if let Some((new_cid, new_sid)) = desired
-        && let (Some(new_stream), Some(new_client)) = (streams.get(&new_cid), clients.get(&new_cid))
-    {
-        *input_serial += 1;
-        let serial = *input_serial;
-        for &kid in &new_client.keyboard_ids {
-            let _ = send_keyboard_enter(new_stream, kid, serial, new_sid);
-            let _ = send_keyboard_modifiers(new_stream, kid, serial, mods_depressed, 0, mods_locked, 0);
-        }
-    }
 }
 
 fn main() -> io::Result<()> {
@@ -508,66 +411,13 @@ fn main() -> io::Result<()> {
         }
 
         // Procesar acciones de portapapeles (wl_data_device / wl_data_offer) entre clientes
-        for &cid in &client_ids {
-            let Some(actions) = clients.get_mut(&cid).map(ClientState::drain_data_actions) else {
-                continue;
-            };
-            for action in actions {
-                match action {
-                    DataDeviceAction::SetSelection {
-                        source_id,
-                        mime_types,
-                    } => {
-                        if let (Some(old_cid), Some(old_src)) =
-                            (clipboard.owner_client_id, clipboard.source_id)
-                            && (old_cid, old_src) != (cid, source_id)
-                            && let Some(old_stream) = streams.get(&old_cid)
-                        {
-                            let _ = send_data_source_cancelled(old_stream, old_src);
-                        }
-                        clipboard.owner_client_id = Some(cid);
-                        clipboard.source_id = Some(source_id);
-                        clipboard.mime_types = mime_types;
-                        if let Some((focus_cid, _)) = keyboard_focused_surface {
-                            send_clipboard_to_client(
-                                focus_cid,
-                                &clipboard,
-                                &streams,
-                                &mut clients,
-                            );
-                        }
-                    }
-                    DataDeviceAction::ClearSelection => {
-                        if clipboard.owner_client_id == Some(cid) {
-                            clipboard = ClipboardState::default();
-                            if let Some((focus_cid, _)) = keyboard_focused_surface {
-                                send_clipboard_to_client(
-                                    focus_cid,
-                                    &clipboard,
-                                    &streams,
-                                    &mut clients,
-                                );
-                            }
-                        }
-                    }
-                    DataDeviceAction::ForwardReceive {
-                        target_client_id,
-                        source_id,
-                        mime_type,
-                        fd,
-                    } => {
-                        if let Some(target_stream) = streams.get(&target_client_id) {
-                            let _ = send_data_source_send(
-                                target_stream,
-                                source_id,
-                                &mime_type,
-                                &fd,
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        process_data_actions(
+            &client_ids,
+            &mut clipboard,
+            keyboard_focused_surface,
+            &streams,
+            &mut clients,
+        );
 
         if let Some(idx) = drm_poll_idx
             && pollfds[idx].revents & POLLIN != 0
@@ -602,121 +452,58 @@ fn main() -> io::Result<()> {
                             cursor_x = (cursor_x + dx).clamp(0, fb_w as i32 - 1);
                             cursor_y = (cursor_y + dy).clamp(0, fb_h as i32 - 1);
 
-                            match dragging {
-                                Some(DragMode::Move {
-                                    id: win_id,
-                                    start_cx: sx,
-                                    start_cy: sy,
-                                    orig_x: ox,
-                                    orig_y: oy,
-                                }) => {
-                                    wm.apply_action(WmAction::Move {
-                                        id: win_id,
-                                        x: ox + (cursor_x - sx),
-                                        y: oy + (cursor_y - sy),
-                                    });
-                                    frame_dirty = true;
-                                }
-                                Some(DragMode::Resize {
-                                    id: win_id,
-                                    edges,
-                                    start_cx,
-                                    start_cy,
-                                    orig_x,
-                                    orig_y,
-                                    orig_w,
-                                    orig_h,
-                                }) => {
-                                    let dx = cursor_x - start_cx;
-                                    let dy = cursor_y - start_cy;
-                                    let mut new_x = orig_x;
-                                    let mut new_y = orig_y;
-                                    let mut new_w = orig_w;
-                                    let mut new_h = orig_h;
-                                    if edges & RESIZE_RIGHT != 0 {
-                                        new_w = (orig_w + dx).max(160);
-                                    } else if edges & RESIZE_LEFT != 0 {
-                                        new_w = (orig_w - dx).max(160);
-                                        new_x = orig_x + (orig_w - new_w);
-                                    }
-                                    if edges & RESIZE_BOTTOM != 0 {
-                                        new_h = (orig_h + dy).max(100);
-                                    } else if edges & RESIZE_TOP != 0 {
-                                        new_h = (orig_h - dy).max(100);
-                                        new_y = orig_y + (orig_h - new_h);
-                                    }
-                                    wm.apply_action(WmAction::Move {
-                                        id: win_id,
-                                        x: new_x,
-                                        y: new_y,
-                                    });
-                                    wm.apply_action(WmAction::Resize {
-                                        id: win_id,
-                                        width: new_w as u32,
-                                        height: new_h as u32,
-                                    });
-                                    if let Some(win) = wm.windows.iter().find(|w| w.id == win_id)
-                                        && let (Some(stream), Some(client)) =
-                                            (streams.get(&win.client_id), clients.get_mut(&win.client_id))
+                            if let Some(drag) = dragging {
+                                apply_drag_motion(
+                                    drag,
+                                    cursor_x,
+                                    cursor_y,
+                                    &mut wm,
+                                    &streams,
+                                    &mut clients,
+                                );
+                                frame_dirty = true;
+                            } else if let Some(HitTarget::ClientArea {
+                                id,
+                                surface_x,
+                                surface_y,
+                            }) = wm.hit_test(cursor_x, cursor_y, fb_w as i32, fb_h as i32)
+                                && let Some(win) = wm.windows.iter().find(|w| w.id == id)
+                                && let (Some(stream), Some(client)) =
+                                    (streams.get(&win.client_id), clients.get(&win.client_id))
+                            {
+                                let target = (win.client_id, win.surface_id);
+                                if hovered_surface != Some(target) {
+                                    if let Some((old_cid, old_sid)) = hovered_surface
+                                        && let (Some(old_stream), Some(old_client)) =
+                                            (streams.get(&old_cid), clients.get(&old_cid))
                                     {
-                                        let serial = client.xdg.next_serial();
-                                        let _ = send_toplevel_configure(
-                                            stream,
-                                            win.xdg_surface_id,
-                                            win.toplevel_id,
-                                            serial,
-                                            new_w,
-                                            new_h,
-                                            false,
-                                        );
-                                    }
-                                    frame_dirty = true;
-                                }
-                                None => {
-                                    if let Some(HitTarget::ClientArea {
-                                        id,
-                                        surface_x,
-                                        surface_y,
-                                    }) = wm.hit_test(cursor_x, cursor_y, fb_w as i32, fb_h as i32)
-                                        && let Some(win) = wm.windows.iter().find(|w| w.id == id)
-                                        && let (Some(stream), Some(client)) =
-                                            (streams.get(&win.client_id), clients.get(&win.client_id))
-                                    {
-                                        let target = (win.client_id, win.surface_id);
-                                        if hovered_surface != Some(target) {
-                                            if let Some((old_cid, old_sid)) = hovered_surface
-                                                && let (Some(old_stream), Some(old_client)) =
-                                                    (streams.get(&old_cid), clients.get(&old_cid))
-                                            {
-                                                input_serial += 1;
-                                                for &pid in &old_client.pointer_ids {
-                                                    let _ = send_pointer_leave(
-                                                        old_stream,
-                                                        pid,
-                                                        input_serial,
-                                                        old_sid,
-                                                    );
-                                                }
-                                            }
-                                            hovered_surface = Some(target);
-                                            input_serial += 1;
-                                            for &pid in &client.pointer_ids {
-                                                let _ = send_pointer_enter(
-                                                    stream,
-                                                    pid,
-                                                    input_serial,
-                                                    win.surface_id,
-                                                    surface_x,
-                                                    surface_y,
-                                                );
-                                            }
-                                        }
-                                        for &pid in &client.pointer_ids {
-                                            let _ = send_pointer_motion(
-                                                stream, pid, time_ms, surface_x, surface_y,
+                                        input_serial += 1;
+                                        for &pid in &old_client.pointer_ids {
+                                            let _ = send_pointer_leave(
+                                                old_stream,
+                                                pid,
+                                                input_serial,
+                                                old_sid,
                                             );
                                         }
                                     }
+                                    hovered_surface = Some(target);
+                                    input_serial += 1;
+                                    for &pid in &client.pointer_ids {
+                                        let _ = send_pointer_enter(
+                                            stream,
+                                            pid,
+                                            input_serial,
+                                            win.surface_id,
+                                            surface_x,
+                                            surface_y,
+                                        );
+                                    }
+                                }
+                                for &pid in &client.pointer_ids {
+                                    let _ = send_pointer_motion(
+                                        stream, pid, time_ms, surface_x, surface_y,
+                                    );
                                 }
                             }
                             cursor_dirty = true;
