@@ -20,14 +20,14 @@ use crate::wire::{WaylandMessage, decode_wl_string, encode_wl_string, send_msg};
 use crate::wm::{WindowManager, WindowState};
 use data_device::{
     DataDeviceAction, WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE_OPCODE,
-    WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE_OPCODE, WL_DATA_DEVICE_RELEASE_OPCODE,
-    WL_DATA_DEVICE_SET_SELECTION_OPCODE, WL_DATA_OFFER_DESTROY_OPCODE,
-    WL_DATA_OFFER_RECEIVE_OPCODE, WL_DATA_SOURCE_DESTROY_OPCODE, WL_DATA_SOURCE_OFFER_OPCODE,
+    WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE_OPCODE, handle_data_device, handle_data_offer,
+    handle_data_source,
 };
 use output::{WL_OUTPUT_RELEASE_OPCODE, send_output_info};
 use seat::{
-    WL_KEYBOARD_RELEASE_OPCODE, WL_POINTER_RELEASE_OPCODE, WL_SEAT_GET_KEYBOARD_OPCODE,
-    WL_SEAT_GET_POINTER_OPCODE, WL_SEAT_RELEASE_OPCODE, send_keyboard_init, send_seat_info,
+    WL_KEYBOARD_RELEASE_OPCODE, WL_POINTER_RELEASE_OPCODE, WL_POINTER_SET_CURSOR_OPCODE,
+    WL_SEAT_GET_KEYBOARD_OPCODE, WL_SEAT_GET_POINTER_OPCODE, WL_SEAT_RELEASE_OPCODE,
+    send_keyboard_init, send_seat_info,
 };
 use shm::{
     ShmState, WL_BUFFER_DESTROY_OPCODE, WL_BUFFER_RELEASE_EVENT, WL_SHM_CREATE_POOL_OPCODE,
@@ -104,6 +104,7 @@ pub struct ClientState {
     pub xdg: XdgState,
     pub pointer_ids: Vec<u32>,
     pub keyboard_ids: Vec<u32>,
+    pub cursor_surface: Option<(u32, i32, i32)>,
     pub data_device_ids: Vec<u32>,
     pub data_sources: HashMap<u32, Vec<String>>,
     pub data_offers: HashMap<u32, (u64, u32)>,
@@ -132,6 +133,7 @@ impl ClientState {
             xdg: XdgState::default(),
             pointer_ids: Vec::new(),
             keyboard_ids: Vec::new(),
+            cursor_surface: None,
             data_device_ids: Vec::new(),
             data_sources: HashMap::new(),
             data_offers: HashMap::new(),
@@ -194,9 +196,22 @@ impl ClientState {
             ObjectKind::ShmBuffer => self.handle_shm_buffer(msg),
             ObjectKind::Seat => self.handle_seat(stream, msg),
             ObjectKind::Pointer => {
-                if msg.opcode == WL_POINTER_RELEASE_OPCODE {
-                    self.objects.remove(&msg.object_id);
-                    self.pointer_ids.retain(|&id| id != msg.object_id);
+                match msg.opcode {
+                    WL_POINTER_SET_CURSOR_OPCODE if msg.payload.len() >= 16 => {
+                        let surface_id = read_u32(&msg.payload, 4)?;
+                        let hotspot_x = read_i32(&msg.payload, 8)?;
+                        let hotspot_y = read_i32(&msg.payload, 12)?;
+                        self.cursor_surface = if surface_id == 0 {
+                            None
+                        } else {
+                            Some((surface_id, hotspot_x, hotspot_y))
+                        };
+                    }
+                    WL_POINTER_RELEASE_OPCODE => {
+                        self.objects.remove(&msg.object_id);
+                        self.pointer_ids.retain(|&id| id != msg.object_id);
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
@@ -214,9 +229,34 @@ impl ClientState {
                 Ok(())
             }
             ObjectKind::DataDeviceManager => self.handle_data_device_manager(msg),
-            ObjectKind::DataSource => self.handle_data_source(msg),
-            ObjectKind::DataDevice => self.handle_data_device(msg),
-            ObjectKind::DataOffer => self.handle_data_offer(msg),
+            ObjectKind::DataSource => {
+                if handle_data_source(msg, &mut self.data_sources) {
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::DataDevice => {
+                if handle_data_device(
+                    msg,
+                    &self.data_sources,
+                    &mut self.data_device_ids,
+                    &mut self.pending_data_actions,
+                ) {
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::DataOffer => {
+                if handle_data_offer(
+                    msg,
+                    &mut self.pending_fds,
+                    &mut self.data_offers,
+                    &mut self.pending_data_actions,
+                ) {
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
             ObjectKind::XdgWmBase => self.handle_xdg_wm_base(msg),
             ObjectKind::XdgPositioner => {
                 if msg.opcode == 0 {
@@ -545,77 +585,6 @@ impl ClientState {
                 let dev_id = read_u32(&msg.payload, 0)?;
                 self.objects.insert(dev_id, ObjectKind::DataDevice);
                 self.data_device_ids.push(dev_id);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn handle_data_source(&mut self, msg: &WaylandMessage) -> io::Result<()> {
-        match msg.opcode {
-            WL_DATA_SOURCE_OFFER_OPCODE => {
-                if let Some((mime, _)) = decode_wl_string(&msg.payload) {
-                    self.data_sources
-                        .entry(msg.object_id)
-                        .or_default()
-                        .push(mime);
-                }
-            }
-            WL_DATA_SOURCE_DESTROY_OPCODE => {
-                self.data_sources.remove(&msg.object_id);
-                self.objects.remove(&msg.object_id);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn handle_data_device(&mut self, msg: &WaylandMessage) -> io::Result<()> {
-        match msg.opcode {
-            WL_DATA_DEVICE_SET_SELECTION_OPCODE if msg.payload.len() >= 4 => {
-                let source_id = read_u32(&msg.payload, 0)?;
-                if source_id == 0 {
-                    self.pending_data_actions
-                        .push(DataDeviceAction::ClearSelection);
-                } else {
-                    let mime_types = self
-                        .data_sources
-                        .get(&source_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    self.pending_data_actions.push(DataDeviceAction::SetSelection {
-                        source_id,
-                        mime_types,
-                    });
-                }
-            }
-            WL_DATA_DEVICE_RELEASE_OPCODE => {
-                self.objects.remove(&msg.object_id);
-                self.data_device_ids.retain(|&id| id != msg.object_id);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn handle_data_offer(&mut self, msg: &WaylandMessage) -> io::Result<()> {
-        match msg.opcode {
-            WL_DATA_OFFER_RECEIVE_OPCODE => {
-                if let Some((mime_type, _)) = decode_wl_string(&msg.payload)
-                    && let Some(fd) = self.pending_fds.pop_front()
-                    && let Some(&(target_client_id, source_id)) = self.data_offers.get(&msg.object_id)
-                {
-                    self.pending_data_actions.push(DataDeviceAction::ForwardReceive {
-                        target_client_id,
-                        source_id,
-                        mime_type,
-                        fd,
-                    });
-                }
-            }
-            WL_DATA_OFFER_DESTROY_OPCODE => {
-                self.data_offers.remove(&msg.object_id);
-                self.objects.remove(&msg.object_id);
             }
             _ => {}
         }
@@ -1099,5 +1068,41 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn pointer_set_cursor_stores_surface_and_hotspot() {
+        let (server_sock, _client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        state.objects.insert(8, ObjectKind::Pointer);
+        state.pointer_ids.push(8);
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_ne_bytes()); // serial
+        payload.extend_from_slice(&42u32.to_ne_bytes()); // surface_id
+        payload.extend_from_slice(&4i32.to_ne_bytes()); // hotspot_x
+        payload.extend_from_slice(&6i32.to_ne_bytes()); // hotspot_y
+        let raw = WaylandMessage::serialize(8, WL_POINTER_SET_CURSOR_OPCODE, &payload);
+        state
+            .handle_message(&server_sock, &WaylandMessage::parse(&raw).unwrap(), &mut wm)
+            .unwrap();
+        assert_eq!(state.cursor_surface, Some((42, 4, 6)));
+
+        // surface_id == 0 oculta el cursor
+        let mut hide = Vec::new();
+        hide.extend_from_slice(&2u32.to_ne_bytes());
+        hide.extend_from_slice(&0u32.to_ne_bytes());
+        hide.extend_from_slice(&0i32.to_ne_bytes());
+        hide.extend_from_slice(&0i32.to_ne_bytes());
+        let raw_hide = WaylandMessage::serialize(8, WL_POINTER_SET_CURSOR_OPCODE, &hide);
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&raw_hide).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(state.cursor_surface, None);
     }
 }

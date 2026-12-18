@@ -180,6 +180,64 @@ impl Framebuffer {
         }
     }
 
+    /// Copia un buffer `wl_shm` con mezcla alfa (`ARGB8888`), útil para cursores.
+    #[allow(dead_code)]
+    pub fn blit_shm_bytes_alpha(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        src_w: u32,
+        src_h: u32,
+        stride: u32,
+        bytes: &[u8],
+    ) {
+        let fb_w = self.width as i32;
+        let fb_h = self.height as i32;
+        let sx_start = (-dst_x).max(0) as u32;
+        let sy_start = (-dst_y).max(0) as u32;
+        let sx_end = src_w.min((fb_w - dst_x).max(0) as u32);
+        let sy_end = src_h.min((fb_h - dst_y).max(0) as u32);
+        if sx_start >= sx_end || sy_start >= sy_end {
+            return;
+        }
+
+        let copy_cols = (sx_end - sx_start) as usize;
+        let dst_x0 = (dst_x + sx_start as i32) as usize;
+        let fb_stride = self.width as usize;
+        let src_stride = stride as usize;
+        let src_x_bytes = (sx_start as usize) * 4;
+
+        for sy in sy_start..sy_end {
+            let row_start = (sy as usize) * src_stride + src_x_bytes;
+            let row_end = row_start + copy_cols * 4;
+            if row_end > bytes.len() {
+                break;
+            }
+            let dst_row = ((dst_y + sy as i32) as usize) * fb_stride + dst_x0;
+            for (dst_px, c) in self.pixels[dst_row..dst_row + copy_cols]
+                .iter_mut()
+                .zip(bytes[row_start..row_end].chunks_exact(4))
+            {
+                let a = c[3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    *dst_px = u32::from_le_bytes([c[0], c[1], c[2], 0xFF]);
+                    continue;
+                }
+                let inv_a = 255 - a;
+                let dr = (*dst_px >> 16) & 0xFF;
+                let dg = (*dst_px >> 8) & 0xFF;
+                let db = *dst_px & 0xFF;
+                let r = (c[2] as u32 * a + dr * inv_a) / 255;
+                let g = (c[1] as u32 * a + dg * inv_a) / 255;
+                let b = (c[0] as u32 * a + db * inv_a) / 255;
+                *dst_px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
     /// Exporta el framebuffer en formato binario PPM (`P6`) de forma atómica.
     pub fn write_ppm(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
@@ -293,6 +351,33 @@ pub fn render_frame(
     }
 
     render_taskbar(fb, wm, clock_text, theme.taskbar_bg);
+}
+
+/// Dibuja el cursor del cliente si definió `wl_pointer::set_cursor`, o la flecha por defecto.
+#[allow(dead_code)]
+pub fn draw_client_cursor(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    client: Option<&ClientState>,
+) {
+    if let Some(c) = client
+        && let Some((surf_id, hx, hy)) = c.cursor_surface
+        && let Some(surf) = c.surfaces.surfaces.get(&surf_id)
+        && let Some(buf_id) = surf.attached_buffer
+        && let Some((shm_buf, pixels)) = c.shm.buffer_pixels(buf_id)
+    {
+        fb.blit_shm_bytes_alpha(
+            x - hx,
+            y - hy,
+            shm_buf.width,
+            shm_buf.height,
+            shm_buf.stride,
+            pixels,
+        );
+        return;
+    }
+    draw_cursor(fb, x, y);
 }
 
 /// Dibuja un puntero de flecha 10x14 original en `(x, y)`.

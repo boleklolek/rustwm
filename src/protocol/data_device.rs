@@ -1,11 +1,12 @@
 //! Implementación de `wl_data_device_manager`, `wl_data_source`, `wl_data_device` y `wl_data_offer`
 //! para portapapeles entre clientes Wayland (con transferencia de FDs vía `SCM_RIGHTS`).
 
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
-use crate::wire::{WaylandMessage, encode_wl_string, send_msg};
+use crate::wire::{WaylandMessage, decode_wl_string, encode_wl_string, send_msg};
 
 pub const WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE_OPCODE: u16 = 0;
 pub const WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE_OPCODE: u16 = 1;
@@ -115,4 +116,83 @@ pub fn send_data_device_clear_selection(
     );
     send_msg(stream, &sel_ev, &[])?;
     Ok(())
+}
+
+/// Despacha mensajes de `wl_data_source`.
+pub fn handle_data_source(
+    msg: &WaylandMessage<'_>,
+    data_sources: &mut HashMap<u32, Vec<String>>,
+) -> bool {
+    match msg.opcode {
+        WL_DATA_SOURCE_OFFER_OPCODE => {
+            if let Some((mime, _)) = decode_wl_string(msg.payload) {
+                data_sources.entry(msg.object_id).or_default().push(mime);
+            }
+            false
+        }
+        WL_DATA_SOURCE_DESTROY_OPCODE => {
+            data_sources.remove(&msg.object_id);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Despacha mensajes de `wl_data_device`. Retorna `true` si el objeto fue liberado.
+pub fn handle_data_device(
+    msg: &WaylandMessage<'_>,
+    data_sources: &HashMap<u32, Vec<String>>,
+    data_device_ids: &mut Vec<u32>,
+    pending_actions: &mut Vec<DataDeviceAction>,
+) -> bool {
+    match msg.opcode {
+        WL_DATA_DEVICE_SET_SELECTION_OPCODE if msg.payload.len() >= 4 => {
+            let source_id = u32::from_ne_bytes(msg.payload[0..4].try_into().unwrap_or([0; 4]));
+            if source_id == 0 {
+                pending_actions.push(DataDeviceAction::ClearSelection);
+            } else {
+                let mime_types = data_sources.get(&source_id).cloned().unwrap_or_default();
+                pending_actions.push(DataDeviceAction::SetSelection {
+                    source_id,
+                    mime_types,
+                });
+            }
+            false
+        }
+        WL_DATA_DEVICE_RELEASE_OPCODE => {
+            data_device_ids.retain(|&id| id != msg.object_id);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Despacha mensajes de `wl_data_offer`. Retorna `true` si el objeto fue destruido.
+pub fn handle_data_offer(
+    msg: &WaylandMessage<'_>,
+    pending_fds: &mut VecDeque<OwnedFd>,
+    data_offers: &mut HashMap<u32, (u64, u32)>,
+    pending_actions: &mut Vec<DataDeviceAction>,
+) -> bool {
+    match msg.opcode {
+        WL_DATA_OFFER_RECEIVE_OPCODE => {
+            if let Some((mime_type, _)) = decode_wl_string(msg.payload)
+                && let Some(fd) = pending_fds.pop_front()
+                && let Some(&(target_client_id, source_id)) = data_offers.get(&msg.object_id)
+            {
+                pending_actions.push(DataDeviceAction::ForwardReceive {
+                    target_client_id,
+                    source_id,
+                    mime_type,
+                    fd,
+                });
+            }
+            false
+        }
+        WL_DATA_OFFER_DESTROY_OPCODE => {
+            data_offers.remove(&msg.object_id);
+            true
+        }
+        _ => false,
+    }
 }
