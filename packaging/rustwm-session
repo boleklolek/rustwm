@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export XDG_CURRENT_DESKTOP="RustWM"
+export XDG_SESSION_TYPE="wayland"
+export WAYLAND_DISPLAY="wayland-9"
+
+exec /usr/local/bin/rustwm_wayland_rs \
+    --drm \
+    --quiet \
+    --rustrix /usr/local/lib/librustrix.so \
+    --script /usr/local/share/rustwm/wm.js

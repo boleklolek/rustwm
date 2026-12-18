@@ -1,0 +1,757 @@
+//! Gestor de ventanas apiladas (estado, foco y decoraciones SSD), 100% original.
+//!
+//! Diseñado para desacoplar las acciones del WM de los protocolos Wayland,
+//! permitiendo que el motor JS `rustrix` dispare comandos y hooks
+//! (reglas de ventanas, atajos, layouts) sin acoplarse al protocolo wire.
+
+use crate::script_bridge::WmEvent;
+
+pub const WORKSPACE_COUNT: usize = 4;
+pub const RESIZE_TOP: u8 = 1;
+pub const RESIZE_BOTTOM: u8 = 2;
+pub const RESIZE_LEFT: u8 = 4;
+pub const RESIZE_RIGHT: u8 = 8;
+
+/// Estado de visualización de una ventana gestionada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowState {
+    Normal,
+    Maximized,
+    Minimized,
+}
+
+/// Ventana registrada en el compositor (respaldada por `wl_surface` + `xdg_toplevel`).
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct Window {
+    pub id: u32,
+    pub client_id: u64,
+    pub surface_id: u32,
+    pub xdg_surface_id: u32,
+    pub toplevel_id: u32,
+    pub title: String,
+    pub app_id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub buffer_id: Option<u32>,
+    pub state: WindowState,
+    pub workspace: usize,
+    pub committed: bool,
+}
+
+/// Acciones de alto nivel sobre el WM (invocables por UI o scripts `rustrix`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WmAction {
+    Focus(u32),
+    Minimize(u32),
+    Maximize(u32),
+    Restore(u32),
+    Move { id: u32, x: i32, y: i32 },
+    Resize { id: u32, width: u32, height: u32 },
+    SwitchWorkspace(usize),
+    MoveWindowToWorkspace { id: u32, workspace: usize },
+    Spawn(String),
+    ExitSession,
+}
+
+/// Efecto devuelto al procesar un clic en la UI del compositor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickEffect {
+    None,
+    Redraw,
+    ExitSession,
+    CloseWindow {
+        client_id: u64,
+        toplevel_id: u32,
+    },
+    ConfigureWindow {
+        client_id: u64,
+        xdg_surface_id: u32,
+        toplevel_id: u32,
+        width: i32,
+        height: i32,
+        maximized: bool,
+    },
+    LaunchApp(String),
+}
+
+/// Gestor de ventanas apiladas (orden bottom-to-top en `windows`).
+#[derive(Debug)]
+pub struct WindowManager {
+    pub windows: Vec<Window>,
+    pub focused_window: Option<u32>,
+    pub active_workspace: usize,
+    pub menu_open: bool,
+    pub pending_events: Vec<WmEvent>,
+    pub pending_spawns: Vec<String>,
+    pub exit_requested: bool,
+    pub screen_w: i32,
+    pub screen_h: i32,
+    next_window_id: u32,
+}
+
+impl Default for WindowManager {
+    fn default() -> Self {
+        Self {
+            windows: Vec::new(),
+            focused_window: None,
+            active_workspace: 0,
+            menu_open: false,
+            pending_events: Vec::new(),
+            pending_spawns: Vec::new(),
+            exit_requested: false,
+            screen_w: 1024,
+            screen_h: 768,
+            next_window_id: 1,
+        }
+    }
+}
+
+impl WindowManager {
+    pub fn set_screen_size(&mut self, width: i32, height: i32) {
+        self.screen_w = width.max(320);
+        self.screen_h = height.max(240);
+    }
+    pub fn drain_events(&mut self) -> Vec<WmEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    pub fn drain_spawns(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_spawns)
+    }
+
+    /// Crea y enfoca una nueva ventana colocándola en cascada estilo stacking WM.
+    pub fn create_window(
+        &mut self,
+        client_id: u64,
+        surface_id: u32,
+        xdg_surface_id: u32,
+        toplevel_id: u32,
+    ) -> u32 {
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+
+        let cascade = ((id - 1) % 8) as i32 * 28;
+        let window = Window {
+            id,
+            client_id,
+            surface_id,
+            xdg_surface_id,
+            toplevel_id,
+            title: String::from("Sin título"),
+            app_id: String::new(),
+            x: 40 + cascade,
+            y: 40 + cascade,
+            width: 640,
+            height: 480,
+            buffer_id: None,
+            state: WindowState::Normal,
+            workspace: self.active_workspace,
+            committed: false,
+        };
+
+        self.windows.push(window);
+        self.focused_window = Some(id);
+        self.pending_events.push(WmEvent::WindowCreated {
+            id,
+            title: String::from("Sin título"),
+            app_id: String::new(),
+        });
+        self.pending_events
+            .push(WmEvent::WindowFocused { id: Some(id) });
+        id
+    }
+
+    pub fn switch_workspace(&mut self, ws: usize) {
+        let ws = ws.min(WORKSPACE_COUNT - 1);
+        if self.active_workspace == ws {
+            self.menu_open = false;
+            return;
+        }
+        self.active_workspace = ws;
+        self.menu_open = false;
+        self.focused_window = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.workspace == ws && w.state != WindowState::Minimized)
+            .map(|w| w.id);
+        self.pending_events.push(WmEvent::WindowFocused {
+            id: self.focused_window,
+        });
+    }
+
+    pub fn remove_by_toplevel(&mut self, client_id: u64, toplevel_id: u32) {
+        if let Some(pos) = self
+            .windows
+            .iter()
+            .position(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+        {
+            let removed_id = self.windows.remove(pos).id;
+            self.pending_events
+                .push(WmEvent::WindowClosed { id: removed_id });
+            if self.focused_window == Some(removed_id) {
+                self.focused_window = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| {
+                        w.workspace == self.active_workspace && w.state != WindowState::Minimized
+                    })
+                    .map(|w| w.id);
+                self.pending_events.push(WmEvent::WindowFocused {
+                    id: self.focused_window,
+                });
+            }
+        }
+    }
+
+    /// Elimina todas las ventanas pertenecientes a un cliente desconectado.
+    pub fn remove_client(&mut self, client_id: u64) -> bool {
+        let mut removed = Vec::new();
+        self.windows.retain(|w| {
+            if w.client_id == client_id {
+                removed.push(w.id);
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            for id in removed {
+                self.pending_events.push(WmEvent::WindowClosed { id });
+            }
+            if let Some(fid) = self.focused_window
+                && !self.windows.iter().any(|w| w.id == fid)
+            {
+                self.focused_window = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.state != WindowState::Minimized)
+                    .map(|w| w.id);
+                self.pending_events.push(WmEvent::WindowFocused {
+                    id: self.focused_window,
+                });
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_title(&mut self, client_id: u64, toplevel_id: u32, title: String) {
+        if let Some(win) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+        {
+            win.title = title.clone();
+            self.pending_events.push(WmEvent::WindowTitleChanged {
+                id: win.id,
+                title,
+            });
+        }
+    }
+
+    pub fn set_app_id(&mut self, client_id: u64, toplevel_id: u32, app_id: String) {
+        if let Some(win) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+        {
+            win.app_id = app_id;
+        }
+    }
+
+    pub fn set_state_by_toplevel(&mut self, client_id: u64, toplevel_id: u32, state: WindowState) {
+        if let Some(win) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+        {
+            win.state = state;
+        }
+    }
+
+    pub fn attach_buffer(&mut self, client_id: u64, surface_id: u32, buffer_id: Option<u32>) {
+        if let Some(win) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.client_id == client_id && w.surface_id == surface_id)
+        {
+            win.buffer_id = buffer_id;
+        }
+    }
+
+    pub fn commit_surface(
+        &mut self,
+        client_id: u64,
+        surface_id: u32,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) {
+        let screen_w = self.screen_w;
+        let screen_h = self.screen_h;
+        if let Some(win) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.client_id == client_id && w.surface_id == surface_id)
+        {
+            let size_changed = width.is_some_and(|w| w != win.width)
+                || height.is_some_and(|h| h != win.height);
+            if let Some(w) = width {
+                win.width = w;
+            }
+            if let Some(h) = height {
+                win.height = h;
+            }
+            if (!win.committed || size_changed) && win.state == WindowState::Normal {
+                let fw = win.width as i32 + 6;
+                let fh = win.height as i32 + 28;
+                if win.x + fw > screen_w {
+                    win.x = (screen_w - fw).max(0);
+                }
+                if win.y + fh > screen_h - 28 {
+                    win.y = (screen_h - 28 - fh).max(0);
+                }
+            }
+            win.committed = true;
+        }
+    }
+
+    /// Aplica una acción de alto nivel (por ejemplo desde el panel o desde `rustrix`).
+    pub fn apply_action(&mut self, action: WmAction) {
+        match action {
+            WmAction::Focus(id) => {
+                if let Some(pos) = self.windows.iter().position(|w| w.id == id) {
+                    let mut win = self.windows.remove(pos);
+                    if win.state == WindowState::Minimized {
+                        win.state = WindowState::Normal;
+                    }
+                    self.windows.push(win);
+                    self.focused_window = Some(id);
+                }
+            }
+            WmAction::Minimize(id) => {
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                    win.state = WindowState::Minimized;
+                }
+                if self.focused_window == Some(id) {
+                    self.focused_window = self
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| w.state != WindowState::Minimized)
+                        .map(|w| w.id);
+                }
+            }
+            WmAction::Maximize(id) => {
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                    win.state = WindowState::Maximized;
+                }
+            }
+            WmAction::Restore(id) => {
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                    win.state = WindowState::Normal;
+                }
+            }
+            WmAction::Move { id, x, y } => {
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                    win.x = x;
+                    win.y = y;
+                }
+            }
+            WmAction::Resize { id, width, height } => {
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                    win.width = width.max(160);
+                    win.height = height.max(100);
+                }
+            }
+            WmAction::SwitchWorkspace(ws) => {
+                self.switch_workspace(ws);
+            }
+            WmAction::MoveWindowToWorkspace { id, workspace } => {
+                let ws = workspace.min(WORKSPACE_COUNT - 1);
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                    win.workspace = ws;
+                }
+                if self.focused_window == Some(id) && ws != self.active_workspace {
+                    self.focused_window = self
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| {
+                            w.workspace == self.active_workspace
+                                && w.state != WindowState::Minimized
+                        })
+                        .map(|w| w.id);
+                }
+            }
+            WmAction::Spawn(cmd) => {
+                self.pending_spawns.push(cmd);
+            }
+            WmAction::ExitSession => {
+                self.exit_requested = true;
+            }
+        }
+    }
+
+    /// Determina qué elemento de ventana o barra inferior está bajo `(x, y)`.
+    pub fn hit_test(&self, x: i32, y: i32, screen_w: i32, screen_h: i32) -> Option<HitTarget> {
+        const TASKBAR_H: i32 = 28;
+        const BORDER: i32 = 3;
+        const TITLEBAR_H: i32 = 22;
+
+        if self.menu_open {
+            let menu_y = screen_h - TASKBAR_H - 74;
+            if x >= 4 && x < 140 && y >= menu_y && y < screen_h - TASKBAR_H {
+                let idx = ((y - menu_y) / 24).clamp(0, 2) as usize;
+                return Some(HitTarget::MenuItem(idx));
+            }
+        }
+
+        if y >= screen_h - TASKBAR_H {
+            if x >= 4 && x < 58 && y >= screen_h - 24 && y < screen_h - 4 {
+                return Some(HitTarget::MenuButton);
+            }
+            // Selector de workspaces a la izquierda del reloj (4 botones de 18x20, gap 2)
+            let ws_total_w = (WORKSPACE_COUNT as i32) * 18 + (WORKSPACE_COUNT as i32 - 1) * 2;
+            let ws_x0 = screen_w - 50 - 6 - ws_total_w;
+            if y >= screen_h - 24 && y < screen_h - 4 && x >= ws_x0 && x < ws_x0 + ws_total_w {
+                let rel = x - ws_x0;
+                if rel % 20 < 18 {
+                    let ws = (rel / 20) as usize;
+                    if ws < WORKSPACE_COUNT {
+                        return Some(HitTarget::WorkspaceButton(ws));
+                    }
+                }
+                return None;
+            }
+            let mut item_x = 4 + 54 + 6;
+            let item_w = 96;
+            let max_x = ws_x0 - 6;
+            for win in &self.windows {
+                if win.workspace != self.active_workspace {
+                    continue;
+                }
+                if item_x + item_w > max_x {
+                    break;
+                }
+                if x >= item_x && x < item_x + item_w && y >= screen_h - 24 && y < screen_h - 4 {
+                    return Some(HitTarget::TaskbarWindow(win.id));
+                }
+                item_x += item_w + 4;
+            }
+            return None;
+        }
+
+        for win in self.windows.iter().rev() {
+            if win.workspace != self.active_workspace || win.state == WindowState::Minimized {
+                continue;
+            }
+            let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
+                (0, 0, screen_w - BORDER * 2, screen_h - TASKBAR_H - TITLEBAR_H - BORDER * 2)
+            } else {
+                (win.x, win.y, win.width as i32, win.height as i32)
+            };
+
+            let fw = cw + BORDER * 2;
+            let fh = ch + TITLEBAR_H + BORDER * 2;
+            if x < wx || x >= wx + fw || y < wy || y >= wy + fh {
+                continue;
+            }
+
+            // Detección de bordes/esquinas para redimensionar ventanas normales
+            if win.state == WindowState::Normal {
+                const GRAB: i32 = 5;
+                let mut edges = 0u8;
+                if x < wx + GRAB {
+                    edges |= RESIZE_LEFT;
+                } else if x >= wx + fw - GRAB {
+                    edges |= RESIZE_RIGHT;
+                }
+                if y < wy + BORDER {
+                    edges |= RESIZE_TOP;
+                } else if y >= wy + fh - GRAB {
+                    edges |= RESIZE_BOTTOM;
+                }
+                if edges != 0 {
+                    return Some(HitTarget::ResizeBorder { id: win.id, edges });
+                }
+            }
+
+            let tb_x = wx + BORDER;
+            let tb_y = wy + BORDER;
+            if y >= tb_y && y < tb_y + TITLEBAR_H {
+                let btn_size = 16;
+                let btn_y = tb_y + 3;
+                let close_x = tb_x + cw - btn_size - 3;
+                let max_x = close_x - btn_size - 2;
+                let min_x = max_x - btn_size - 2;
+
+                if y >= btn_y && y < btn_y + btn_size {
+                    if x >= close_x && x < close_x + btn_size {
+                        return Some(HitTarget::CloseButton(win.id));
+                    }
+                    if x >= max_x && x < max_x + btn_size {
+                        return Some(HitTarget::MaximizeButton(win.id));
+                    }
+                    if x >= min_x && x < min_x + btn_size {
+                        return Some(HitTarget::MinimizeButton(win.id));
+                    }
+                }
+                return Some(HitTarget::Titlebar(win.id));
+            }
+
+            let client_x = wx + BORDER;
+            let client_y = wy + BORDER + TITLEBAR_H;
+            return Some(HitTarget::ClientArea {
+                id: win.id,
+                surface_x: x - client_x,
+                surface_y: y - client_y,
+            });
+        }
+
+        None
+    }
+
+    /// Procesa un clic izquierdo en `(x, y)` y devuelve el efecto a ejecutar.
+    pub fn handle_left_click(&mut self, x: i32, y: i32, screen_w: i32, screen_h: i32) -> ClickEffect {
+        let Some(target) = self.hit_test(x, y, screen_w, screen_h) else {
+            if self.menu_open {
+                self.menu_open = false;
+                return ClickEffect::Redraw;
+            }
+            return ClickEffect::None;
+        };
+
+        match target {
+            HitTarget::MenuButton => {
+                self.menu_open = !self.menu_open;
+                ClickEffect::Redraw
+            }
+            HitTarget::WorkspaceButton(ws) => {
+                self.switch_workspace(ws);
+                ClickEffect::Redraw
+            }
+            HitTarget::MenuItem(idx) => {
+                self.menu_open = false;
+                match idx {
+                    0 => ClickEffect::LaunchApp(String::from("terminal")),
+                    1 => {
+                        for win in &mut self.windows {
+                            win.state = WindowState::Minimized;
+                        }
+                        self.focused_window = None;
+                        ClickEffect::Redraw
+                    }
+                    2 => {
+                        self.exit_requested = true;
+                        ClickEffect::ExitSession
+                    }
+                    _ => ClickEffect::Redraw,
+                }
+            }
+            HitTarget::TaskbarWindow(id) => {
+                if self.focused_window == Some(id) {
+                    self.apply_action(WmAction::Minimize(id));
+                } else {
+                    self.apply_action(WmAction::Focus(id));
+                }
+                ClickEffect::Redraw
+            }
+            HitTarget::MinimizeButton(id) => {
+                self.apply_action(WmAction::Minimize(id));
+                ClickEffect::Redraw
+            }
+            HitTarget::MaximizeButton(id) => {
+                if let Some(win) = self.windows.iter().find(|w| w.id == id).cloned() {
+                    let maximizing = win.state != WindowState::Maximized;
+                    if maximizing {
+                        self.apply_action(WmAction::Maximize(id));
+                        return ClickEffect::ConfigureWindow {
+                            client_id: win.client_id,
+                            xdg_surface_id: win.xdg_surface_id,
+                            toplevel_id: win.toplevel_id,
+                            width: screen_w - 6,
+                            height: screen_h - 28 - 22 - 6,
+                            maximized: true,
+                        };
+                    } else {
+                        self.apply_action(WmAction::Restore(id));
+                        return ClickEffect::ConfigureWindow {
+                            client_id: win.client_id,
+                            xdg_surface_id: win.xdg_surface_id,
+                            toplevel_id: win.toplevel_id,
+                            width: 640,
+                            height: 480,
+                            maximized: false,
+                        };
+                    }
+                }
+                ClickEffect::None
+            }
+            HitTarget::CloseButton(id) => {
+                if let Some(win) = self.windows.iter().find(|w| w.id == id).cloned() {
+                    return ClickEffect::CloseWindow {
+                        client_id: win.client_id,
+                        toplevel_id: win.toplevel_id,
+                    };
+                }
+                ClickEffect::None
+            }
+            HitTarget::Titlebar(id) | HitTarget::ClientArea { id, .. } | HitTarget::ResizeBorder { id, .. } => {
+                self.apply_action(WmAction::Focus(id));
+                ClickEffect::Redraw
+            }
+        }
+    }
+}
+
+/// Resultado de hit-testing sobre ventanas y barra de tareas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitTarget {
+    MenuButton,
+    MenuItem(usize),
+    WorkspaceButton(usize),
+    TaskbarWindow(u32),
+    MinimizeButton(u32),
+    MaximizeButton(u32),
+    CloseButton(u32),
+    Titlebar(u32),
+    ResizeBorder { id: u32, edges: u8 },
+    ClientArea { id: u32, surface_x: i32, surface_y: i32 },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stacking_focus_and_minimize() {
+        let mut wm = WindowManager::default();
+        let w1 = wm.create_window(1, 10, 15, 20);
+        let w2 = wm.create_window(2, 11, 16, 21);
+        assert_eq!(wm.focused_window, Some(w2));
+
+        wm.apply_action(WmAction::Focus(w1));
+        assert_eq!(wm.focused_window, Some(w1));
+        assert_eq!(wm.windows.last().unwrap().id, w1);
+
+        wm.apply_action(WmAction::Minimize(w1));
+        assert_eq!(wm.focused_window, Some(w2));
+    }
+
+    #[test]
+    fn hit_test_buttons_and_taskbar() {
+        let mut wm = WindowManager::default();
+        let w1 = wm.create_window(1, 10, 15, 20);
+        // w1: x=40, y=40, width=640, height=480 -> tb_x=43, tb_y=43, close_x=43+640-19=664
+        assert_eq!(
+            wm.hit_test(666, 50, 1024, 768),
+            Some(HitTarget::CloseButton(w1))
+        );
+        assert_eq!(
+            wm.hit_test(100, 50, 1024, 768),
+            Some(HitTarget::Titlebar(w1))
+        );
+        assert_eq!(
+            wm.hit_test(80, 750, 1024, 768),
+            Some(HitTarget::TaskbarWindow(w1))
+        );
+
+        assert_eq!(
+            wm.handle_left_click(80, 750, 1024, 768),
+            ClickEffect::Redraw
+        );
+        assert_eq!(wm.windows[0].state, WindowState::Minimized);
+
+        assert_eq!(
+            wm.handle_left_click(666, 50, 1024, 768),
+            ClickEffect::None
+        );
+        // Al restaurar y pulsar X, debe devolver ClickEffect::CloseWindow
+        wm.apply_action(WmAction::Focus(w1));
+        assert_eq!(
+            wm.handle_left_click(666, 50, 1024, 768),
+            ClickEffect::CloseWindow {
+                client_id: 1,
+                toplevel_id: 20,
+            }
+        );
+
+        // Abrir menú y pulsar "Cerrar" (ítem 2) debe devolver ClickEffect::ExitSession
+        assert_eq!(
+            wm.handle_left_click(20, 750, 1024, 768),
+            ClickEffect::Redraw
+        );
+        assert!(wm.menu_open);
+        assert_eq!(
+            wm.handle_left_click(20, 768 - 28 - 10, 1024, 768),
+            ClickEffect::ExitSession
+        );
+        assert!(wm.exit_requested);
+    }
+
+    #[test]
+    fn workspaces_isolate_windows_and_switch_focus() {
+        let mut wm = WindowManager::default();
+        let w1 = wm.create_window(1, 10, 15, 20);
+        assert_eq!(wm.active_workspace, 0);
+        assert_eq!(wm.focused_window, Some(w1));
+
+        // Pulsar botón del workspace 2 (índice 1): ws_x0 = 1024 - 50 - 6 - 78 = 890, botón 1 en [910..928)
+        assert_eq!(
+            wm.hit_test(915, 750, 1024, 768),
+            Some(HitTarget::WorkspaceButton(1))
+        );
+        assert_eq!(
+            wm.handle_left_click(915, 750, 1024, 768),
+            ClickEffect::Redraw
+        );
+        assert_eq!(wm.active_workspace, 1);
+        assert_eq!(wm.focused_window, None);
+        // w1 no debe ser visible en hit_test en el workspace 1
+        assert_eq!(wm.hit_test(100, 50, 1024, 768), None);
+
+        let w2 = wm.create_window(2, 11, 16, 21);
+        assert_eq!(wm.windows.iter().find(|w| w.id == w2).unwrap().workspace, 1);
+        assert_eq!(wm.focused_window, Some(w2));
+
+        // Volver al workspace 0 restaura foco a w1
+        wm.switch_workspace(0);
+        assert_eq!(wm.focused_window, Some(w1));
+    }
+
+    #[test]
+    fn hit_test_resize_borders() {
+        let mut wm = WindowManager::default();
+        let w1 = wm.create_window(1, 10, 15, 20);
+        // w1: x=40, y=40, fw=646, fh=508 -> esquina inferior derecha en (685, 547)
+        assert_eq!(
+            wm.hit_test(41, 200, 1024, 768),
+            Some(HitTarget::ResizeBorder {
+                id: w1,
+                edges: RESIZE_LEFT
+            })
+        );
+        assert_eq!(
+            wm.hit_test(684, 546, 1024, 768),
+            Some(HitTarget::ResizeBorder {
+                id: w1,
+                edges: RESIZE_RIGHT | RESIZE_BOTTOM
+            })
+        );
+        assert_eq!(
+            wm.hit_test(200, 41, 1024, 768),
+            Some(HitTarget::ResizeBorder {
+                id: w1,
+                edges: RESIZE_TOP
+            })
+        );
+    }
+}

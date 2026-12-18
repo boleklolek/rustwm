@@ -1,0 +1,5 @@
+/target/
+*.ppm
+*.swp
+*~
+.DS_Store

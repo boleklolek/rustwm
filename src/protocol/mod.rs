@@ -1,0 +1,1103 @@
+//! Implementación de interfaces del protocolo Wayland.
+//!
+//! Módulos actuales: `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface`,
+//! `wl_shm`, `wl_shm_pool`, `wl_buffer`, `wl_seat`, `wl_pointer`, `wl_keyboard`,
+//! `xdg_wm_base`, `xdg_surface` y `xdg_toplevel`.
+
+pub mod data_device;
+pub mod output;
+pub mod seat;
+pub mod shm;
+pub mod surface;
+pub mod xdg;
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+
+use crate::wire::{WaylandMessage, decode_wl_string, encode_wl_string, send_msg};
+use crate::wm::{WindowManager, WindowState};
+use data_device::{
+    DataDeviceAction, WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE_OPCODE,
+    WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE_OPCODE, WL_DATA_DEVICE_RELEASE_OPCODE,
+    WL_DATA_DEVICE_SET_SELECTION_OPCODE, WL_DATA_OFFER_DESTROY_OPCODE,
+    WL_DATA_OFFER_RECEIVE_OPCODE, WL_DATA_SOURCE_DESTROY_OPCODE, WL_DATA_SOURCE_OFFER_OPCODE,
+};
+use output::{WL_OUTPUT_RELEASE_OPCODE, send_output_info};
+use seat::{
+    WL_KEYBOARD_RELEASE_OPCODE, WL_POINTER_RELEASE_OPCODE, WL_SEAT_GET_KEYBOARD_OPCODE,
+    WL_SEAT_GET_POINTER_OPCODE, WL_SEAT_RELEASE_OPCODE, send_keyboard_init, send_seat_info,
+};
+use shm::{
+    ShmState, WL_BUFFER_DESTROY_OPCODE, WL_BUFFER_RELEASE_EVENT, WL_SHM_CREATE_POOL_OPCODE,
+    WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888, WL_SHM_POOL_CREATE_BUFFER_OPCODE,
+    WL_SHM_POOL_DESTROY_OPCODE, WL_SHM_POOL_RESIZE_OPCODE, serialize_shm_format,
+};
+use surface::{
+    SurfaceStore, WL_COMPOSITOR_CREATE_REGION_OPCODE, WL_COMPOSITOR_CREATE_SURFACE_OPCODE,
+    WL_SURFACE_ATTACH_OPCODE, WL_SURFACE_COMMIT_OPCODE, WL_SURFACE_DESTROY_OPCODE,
+    WL_SURFACE_FRAME_OPCODE,
+};
+use xdg::{
+    XDG_POPUP_DESTROY_OPCODE, XDG_SURFACE_ACK_CONFIGURE_OPCODE, XDG_SURFACE_DESTROY_OPCODE,
+    XDG_SURFACE_GET_POPUP_OPCODE, XDG_SURFACE_GET_TOPLEVEL_OPCODE,
+    XDG_SURFACE_SET_WINDOW_GEOMETRY_OPCODE, XDG_TOPLEVEL_DESTROY_OPCODE,
+    XDG_TOPLEVEL_SET_APP_ID_OPCODE, XDG_TOPLEVEL_SET_MAXIMIZED_OPCODE,
+    XDG_TOPLEVEL_SET_MINIMIZED_OPCODE, XDG_TOPLEVEL_SET_TITLE_OPCODE,
+    XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE, XDG_WM_BASE_CREATE_POSITIONER_OPCODE,
+    XDG_WM_BASE_DESTROY_OPCODE, XDG_WM_BASE_GET_XDG_SURFACE_OPCODE, XDG_WM_BASE_PONG_OPCODE,
+    XdgState, ZXDG_DECORATION_MANAGER_DESTROY_OPCODE,
+    ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE,
+    ZXDG_TOPLEVEL_DECORATION_DESTROY_OPCODE, ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE,
+    ZXDG_TOPLEVEL_DECORATION_UNSET_MODE_OPCODE, send_decoration_server_side,
+    send_initial_configure, send_popup_configure,
+};
+
+pub const WL_DISPLAY_ID: u32 = 1;
+pub const WL_DISPLAY_SYNC_OPCODE: u16 = 0;
+pub const WL_DISPLAY_GET_REGISTRY_OPCODE: u16 = 1;
+
+pub const WL_REGISTRY_BIND_OPCODE: u16 = 0;
+pub const WL_REGISTRY_GLOBAL_EVENT: u16 = 0;
+pub const WL_CALLBACK_DONE_EVENT: u16 = 0;
+
+/// Tipo de objeto Wayland asociado a un ID dentro de la sesión de un cliente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Display,
+    Registry,
+    Compositor,
+    Subcompositor,
+    Subsurface,
+    Surface,
+    Region,
+    Shm,
+    ShmPool,
+    ShmBuffer,
+    Seat,
+    Pointer,
+    Keyboard,
+    Output,
+    DataDeviceManager,
+    DataSource,
+    DataDevice,
+    DataOffer,
+    XdgWmBase,
+    XdgPositioner,
+    XdgSurface,
+    XdgToplevel,
+    XdgPopup,
+    DecorationManager,
+    ToplevelDecoration,
+}
+
+/// Estado por cliente conectado al compositor.
+#[derive(Debug)]
+pub struct ClientState {
+    pub client_id: u64,
+    pub objects: HashMap<u32, ObjectKind>,
+    pub pending_fds: VecDeque<OwnedFd>,
+    pub recv_pending: Vec<u8>,
+    pub shm: ShmState,
+    pub surfaces: SurfaceStore,
+    pub xdg: XdgState,
+    pub pointer_ids: Vec<u32>,
+    pub keyboard_ids: Vec<u32>,
+    pub data_device_ids: Vec<u32>,
+    pub data_sources: HashMap<u32, Vec<String>>,
+    pub data_offers: HashMap<u32, (u64, u32)>,
+    pub pending_data_actions: Vec<DataDeviceAction>,
+    next_server_id: u32,
+    pub dirty: bool,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl ClientState {
+    pub fn new(client_id: u64) -> Self {
+        let mut objects = HashMap::new();
+        objects.insert(WL_DISPLAY_ID, ObjectKind::Display);
+        Self {
+            client_id,
+            objects,
+            pending_fds: VecDeque::new(),
+            recv_pending: Vec::new(),
+            shm: ShmState::default(),
+            surfaces: SurfaceStore::default(),
+            xdg: XdgState::default(),
+            pointer_ids: Vec::new(),
+            keyboard_ids: Vec::new(),
+            data_device_ids: Vec::new(),
+            data_sources: HashMap::new(),
+            data_offers: HashMap::new(),
+            pending_data_actions: Vec::new(),
+            next_server_id: 0xFF00_0000,
+            dirty: false,
+        }
+    }
+
+    pub fn alloc_server_id(&mut self) -> u32 {
+        let id = self.next_server_id;
+        self.next_server_id = self.next_server_id.wrapping_add(1).max(0xFF00_0000);
+        id
+    }
+
+    pub fn drain_data_actions(&mut self) -> Vec<DataDeviceAction> {
+        std::mem::take(&mut self.pending_data_actions)
+    }
+
+    pub fn push_fds(&mut self, fds: Vec<OwnedFd>) {
+        self.pending_fds.extend(fds);
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        let d = self.dirty;
+        self.dirty = false;
+        d
+    }
+
+    pub fn handle_message(
+        &mut self,
+        stream: &UnixStream,
+        msg: &WaylandMessage<'_>,
+        wm: &mut WindowManager,
+    ) -> io::Result<()> {
+        let Some(&kind) = self.objects.get(&msg.object_id) else {
+            return Ok(());
+        };
+
+        match kind {
+            ObjectKind::Display => self.handle_display(stream, msg),
+            ObjectKind::Registry => self.handle_registry(stream, msg),
+            ObjectKind::Compositor => self.handle_compositor(msg),
+            ObjectKind::Subcompositor => self.handle_subcompositor(msg),
+            ObjectKind::Subsurface => {
+                if msg.opcode == 0 {
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::Surface => self.handle_surface(stream, msg, wm),
+            ObjectKind::Region => {
+                if msg.opcode == 0 {
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::Shm => self.handle_shm(msg),
+            ObjectKind::ShmPool => self.handle_shm_pool(msg),
+            ObjectKind::ShmBuffer => self.handle_shm_buffer(msg),
+            ObjectKind::Seat => self.handle_seat(stream, msg),
+            ObjectKind::Pointer => {
+                if msg.opcode == WL_POINTER_RELEASE_OPCODE {
+                    self.objects.remove(&msg.object_id);
+                    self.pointer_ids.retain(|&id| id != msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::Keyboard => {
+                if msg.opcode == WL_KEYBOARD_RELEASE_OPCODE {
+                    self.objects.remove(&msg.object_id);
+                    self.keyboard_ids.retain(|&id| id != msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::Output => {
+                if msg.opcode == WL_OUTPUT_RELEASE_OPCODE {
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::DataDeviceManager => self.handle_data_device_manager(msg),
+            ObjectKind::DataSource => self.handle_data_source(msg),
+            ObjectKind::DataDevice => self.handle_data_device(msg),
+            ObjectKind::DataOffer => self.handle_data_offer(msg),
+            ObjectKind::XdgWmBase => self.handle_xdg_wm_base(msg),
+            ObjectKind::XdgPositioner => {
+                if msg.opcode == 0 {
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::XdgSurface => self.handle_xdg_surface(stream, msg, wm),
+            ObjectKind::XdgToplevel => self.handle_xdg_toplevel(msg, wm),
+            ObjectKind::XdgPopup => {
+                if msg.opcode == XDG_POPUP_DESTROY_OPCODE {
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::DecorationManager => self.handle_decoration_manager(stream, msg),
+            ObjectKind::ToplevelDecoration => self.handle_toplevel_decoration(stream, msg),
+        }
+    }
+
+    fn handle_display(&mut self, stream: &UnixStream, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            WL_DISPLAY_SYNC_OPCODE if msg.payload.len() >= 4 => {
+                let callback_id = read_u32(&msg.payload, 0)?;
+                send_callback_done(stream, callback_id, 0)?;
+            }
+            WL_DISPLAY_GET_REGISTRY_OPCODE if msg.payload.len() >= 4 => {
+                let new_registry_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(new_registry_id, ObjectKind::Registry);
+                println!("    [wl_display::get_registry] ID asignado: {new_registry_id}");
+
+                announce_global(stream, new_registry_id, 1, "wl_compositor", 4)?;
+                announce_global(stream, new_registry_id, 2, "wl_shm", 1)?;
+                announce_global(stream, new_registry_id, 3, "xdg_wm_base", 2)?;
+                announce_global(stream, new_registry_id, 4, "wl_seat", 5)?;
+                announce_global(stream, new_registry_id, 5, "wl_output", 4)?;
+                announce_global(stream, new_registry_id, 6, "wl_data_device_manager", 3)?;
+                announce_global(
+                    stream,
+                    new_registry_id,
+                    7,
+                    "zxdg_decoration_manager_v1",
+                    1,
+                )?;
+                announce_global(stream, new_registry_id, 8, "wl_subcompositor", 1)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_registry(&mut self, stream: &UnixStream, msg: &WaylandMessage) -> io::Result<()> {
+        if msg.opcode != WL_REGISTRY_BIND_OPCODE || msg.payload.len() < 12 {
+            return Ok(());
+        }
+
+        let _name = read_u32(&msg.payload, 0)?;
+        let Some((interface, consumed)) = decode_wl_string(&msg.payload[4..]) else {
+            return Ok(());
+        };
+        let rest_offset = 4 + consumed;
+        if msg.payload.len() < rest_offset + 8 {
+            return Ok(());
+        }
+
+        let _version = read_u32(&msg.payload, rest_offset)?;
+        let new_id = read_u32(&msg.payload, rest_offset + 4)?;
+
+        let kind = match interface.as_str() {
+            "wl_compositor" => ObjectKind::Compositor,
+            "wl_shm" => ObjectKind::Shm,
+            "xdg_wm_base" => ObjectKind::XdgWmBase,
+            "wl_seat" => ObjectKind::Seat,
+            "wl_output" => ObjectKind::Output,
+            "wl_data_device_manager" => ObjectKind::DataDeviceManager,
+            "zxdg_decoration_manager_v1" => ObjectKind::DecorationManager,
+            "wl_subcompositor" => ObjectKind::Subcompositor,
+            _ => return Ok(()),
+        };
+
+        self.objects.insert(new_id, kind);
+        println!("    [wl_registry::bind] {interface} -> ID {new_id}");
+
+        match kind {
+            ObjectKind::Shm => {
+                send_msg(stream, &serialize_shm_format(new_id, WL_SHM_FORMAT_ARGB8888), &[])?;
+                send_msg(stream, &serialize_shm_format(new_id, WL_SHM_FORMAT_XRGB8888), &[])?;
+            }
+            ObjectKind::Seat => {
+                send_seat_info(stream, new_id, "seat0")?;
+            }
+            ObjectKind::Output => {
+                send_output_info(stream, new_id, 1024, 768, 60_000, "HEADLESS-1")?;
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    fn handle_subcompositor(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            0 => {
+                self.objects.remove(&msg.object_id);
+            }
+            1 if msg.payload.len() >= 12 => {
+                let sub_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(sub_id, ObjectKind::Subsurface);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_decoration_manager(
+        &mut self,
+        stream: &UnixStream,
+        msg: &WaylandMessage,
+    ) -> io::Result<()> {
+        match msg.opcode {
+            ZXDG_DECORATION_MANAGER_DESTROY_OPCODE => {
+                self.objects.remove(&msg.object_id);
+            }
+            ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE if msg.payload.len() >= 8 => {
+                let deco_id = read_u32(&msg.payload, 0)?;
+                let toplevel_id = read_u32(&msg.payload, 4)?;
+                self.objects.insert(deco_id, ObjectKind::ToplevelDecoration);
+                self.xdg.deco_to_toplevel.insert(deco_id, toplevel_id);
+                send_decoration_server_side(stream, deco_id)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_toplevel_decoration(
+        &mut self,
+        stream: &UnixStream,
+        msg: &WaylandMessage,
+    ) -> io::Result<()> {
+        match msg.opcode {
+            ZXDG_TOPLEVEL_DECORATION_DESTROY_OPCODE => {
+                self.xdg.deco_to_toplevel.remove(&msg.object_id);
+                self.objects.remove(&msg.object_id);
+            }
+            ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE
+            | ZXDG_TOPLEVEL_DECORATION_UNSET_MODE_OPCODE => {
+                send_decoration_server_side(stream, msg.object_id)?;
+                if let Some(&toplevel_id) = self.xdg.deco_to_toplevel.get(&msg.object_id)
+                    && let Some(&xdg_surface_id) = self.xdg.toplevel_to_xdg_surface.get(&toplevel_id)
+                {
+                    let serial = self.xdg.next_serial();
+                    send_initial_configure(stream, xdg_surface_id, toplevel_id, serial)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_compositor(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            WL_COMPOSITOR_CREATE_SURFACE_OPCODE if msg.payload.len() >= 4 => {
+                let surface_id = read_u32(&msg.payload, 0)?;
+                self.surfaces.create_surface(surface_id);
+                self.objects.insert(surface_id, ObjectKind::Surface);
+                println!("    [wl_compositor::create_surface] surface={surface_id}");
+            }
+            WL_COMPOSITOR_CREATE_REGION_OPCODE if msg.payload.len() >= 4 => {
+                let region_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(region_id, ObjectKind::Region);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_surface(
+        &mut self,
+        stream: &UnixStream,
+        msg: &WaylandMessage,
+        wm: &mut WindowManager,
+    ) -> io::Result<()> {
+        match msg.opcode {
+            WL_SURFACE_DESTROY_OPCODE => {
+                self.surfaces.destroy_surface(msg.object_id);
+                self.objects.remove(&msg.object_id);
+            }
+            WL_SURFACE_ATTACH_OPCODE if msg.payload.len() >= 12 => {
+                let raw_buf = read_u32(&msg.payload, 0)?;
+                let buffer_id = if raw_buf == 0 { None } else { Some(raw_buf) };
+                self.surfaces.attach(msg.object_id, buffer_id);
+            }
+            WL_SURFACE_FRAME_OPCODE if msg.payload.len() >= 4 => {
+                let callback_id = read_u32(&msg.payload, 0)?;
+                self.surfaces.add_frame_callback(msg.object_id, callback_id);
+            }
+            WL_SURFACE_COMMIT_OPCODE => {
+                let (buffer_id, released_buffer, callbacks) = self.surfaces.commit(msg.object_id);
+                let dims = buffer_id
+                    .and_then(|bid| self.shm.buffers.get(&bid))
+                    .map(|b| (b.width, b.height));
+
+                wm.attach_buffer(self.client_id, msg.object_id, buffer_id);
+                wm.commit_surface(
+                    self.client_id,
+                    msg.object_id,
+                    dims.map(|(w, _)| w),
+                    dims.map(|(_, h)| h),
+                );
+
+                if let Some(old_buf) = released_buffer
+                    && self.objects.contains_key(&old_buf)
+                {
+                    let release_ev = WaylandMessage::serialize(old_buf, WL_BUFFER_RELEASE_EVENT, &[]);
+                    send_msg(stream, &release_ev, &[])?;
+                }
+
+                for cb in callbacks {
+                    send_callback_done(stream, cb, 0)?;
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_shm(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        if msg.opcode != WL_SHM_CREATE_POOL_OPCODE || msg.payload.len() < 8 {
+            return Ok(());
+        }
+
+        let pool_id = read_u32(&msg.payload, 0)?;
+        let size = read_i32(&msg.payload, 4)?;
+        let fd = self.pending_fds.pop_front().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wl_shm::create_pool sin descriptor SCM_RIGHTS disponible",
+            )
+        })?;
+
+        self.shm.create_pool(pool_id, fd, size)?;
+        self.objects.insert(pool_id, ObjectKind::ShmPool);
+        println!("    [wl_shm::create_pool] pool={pool_id}, size={size}b");
+        Ok(())
+    }
+
+    fn handle_shm_pool(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            WL_SHM_POOL_CREATE_BUFFER_OPCODE if msg.payload.len() >= 24 => {
+                let buffer_id = read_u32(&msg.payload, 0)?;
+                let offset = read_i32(&msg.payload, 4)?;
+                let width = read_i32(&msg.payload, 8)?;
+                let height = read_i32(&msg.payload, 12)?;
+                let stride = read_i32(&msg.payload, 16)?;
+                let format = read_u32(&msg.payload, 20)?;
+
+                self.shm.create_buffer(
+                    msg.object_id,
+                    buffer_id,
+                    offset,
+                    width,
+                    height,
+                    stride,
+                    format,
+                )?;
+                self.objects.insert(buffer_id, ObjectKind::ShmBuffer);
+                println!(
+                    "    [wl_shm_pool::create_buffer] pool={}, buf={buffer_id}, {width}x{height} (stride={stride})",
+                    msg.object_id
+                );
+            }
+            WL_SHM_POOL_DESTROY_OPCODE => {
+                self.shm.destroy_pool(msg.object_id);
+                self.objects.remove(&msg.object_id);
+            }
+            WL_SHM_POOL_RESIZE_OPCODE if msg.payload.len() >= 4 => {
+                let new_size = read_i32(&msg.payload, 0)?;
+                self.shm.resize_pool(msg.object_id, new_size)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_shm_buffer(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        if msg.opcode == WL_BUFFER_DESTROY_OPCODE {
+            self.shm.destroy_buffer(msg.object_id);
+            self.objects.remove(&msg.object_id);
+        }
+        Ok(())
+    }
+
+    fn handle_seat(&mut self, stream: &UnixStream, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            WL_SEAT_GET_POINTER_OPCODE if msg.payload.len() >= 4 => {
+                let ptr_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(ptr_id, ObjectKind::Pointer);
+                self.pointer_ids.push(ptr_id);
+                println!("    [wl_seat::get_pointer] pointer={ptr_id}");
+            }
+            WL_SEAT_GET_KEYBOARD_OPCODE if msg.payload.len() >= 4 => {
+                let kbd_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(kbd_id, ObjectKind::Keyboard);
+                self.keyboard_ids.push(kbd_id);
+                send_keyboard_init(stream, kbd_id)?;
+                println!("    [wl_seat::get_keyboard] keyboard={kbd_id}");
+            }
+            WL_SEAT_RELEASE_OPCODE => {
+                self.objects.remove(&msg.object_id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_data_device_manager(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE_OPCODE if msg.payload.len() >= 4 => {
+                let src_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(src_id, ObjectKind::DataSource);
+                self.data_sources.insert(src_id, Vec::new());
+            }
+            WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE_OPCODE if msg.payload.len() >= 4 => {
+                let dev_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(dev_id, ObjectKind::DataDevice);
+                self.data_device_ids.push(dev_id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_data_source(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            WL_DATA_SOURCE_OFFER_OPCODE => {
+                if let Some((mime, _)) = decode_wl_string(&msg.payload) {
+                    self.data_sources
+                        .entry(msg.object_id)
+                        .or_default()
+                        .push(mime);
+                }
+            }
+            WL_DATA_SOURCE_DESTROY_OPCODE => {
+                self.data_sources.remove(&msg.object_id);
+                self.objects.remove(&msg.object_id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_data_device(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            WL_DATA_DEVICE_SET_SELECTION_OPCODE if msg.payload.len() >= 4 => {
+                let source_id = read_u32(&msg.payload, 0)?;
+                if source_id == 0 {
+                    self.pending_data_actions
+                        .push(DataDeviceAction::ClearSelection);
+                } else {
+                    let mime_types = self
+                        .data_sources
+                        .get(&source_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.pending_data_actions.push(DataDeviceAction::SetSelection {
+                        source_id,
+                        mime_types,
+                    });
+                }
+            }
+            WL_DATA_DEVICE_RELEASE_OPCODE => {
+                self.objects.remove(&msg.object_id);
+                self.data_device_ids.retain(|&id| id != msg.object_id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_data_offer(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            WL_DATA_OFFER_RECEIVE_OPCODE => {
+                if let Some((mime_type, _)) = decode_wl_string(&msg.payload)
+                    && let Some(fd) = self.pending_fds.pop_front()
+                    && let Some(&(target_client_id, source_id)) = self.data_offers.get(&msg.object_id)
+                {
+                    self.pending_data_actions.push(DataDeviceAction::ForwardReceive {
+                        target_client_id,
+                        source_id,
+                        mime_type,
+                        fd,
+                    });
+                }
+            }
+            WL_DATA_OFFER_DESTROY_OPCODE => {
+                self.data_offers.remove(&msg.object_id);
+                self.objects.remove(&msg.object_id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_xdg_wm_base(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            XDG_WM_BASE_DESTROY_OPCODE => {
+                self.objects.remove(&msg.object_id);
+            }
+            XDG_WM_BASE_CREATE_POSITIONER_OPCODE if msg.payload.len() >= 4 => {
+                let pos_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(pos_id, ObjectKind::XdgPositioner);
+            }
+            XDG_WM_BASE_GET_XDG_SURFACE_OPCODE if msg.payload.len() >= 8 => {
+                let xdg_surface_id = read_u32(&msg.payload, 0)?;
+                let wl_surface_id = read_u32(&msg.payload, 4)?;
+                self.xdg.register_xdg_surface(xdg_surface_id, wl_surface_id);
+                self.objects.insert(xdg_surface_id, ObjectKind::XdgSurface);
+                println!(
+                    "    [xdg_wm_base::get_xdg_surface] xdg_surface={xdg_surface_id} -> wl_surface={wl_surface_id}"
+                );
+            }
+            XDG_WM_BASE_PONG_OPCODE => {}
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_xdg_surface(
+        &mut self,
+        stream: &UnixStream,
+        msg: &WaylandMessage,
+        wm: &mut WindowManager,
+    ) -> io::Result<()> {
+        match msg.opcode {
+            XDG_SURFACE_DESTROY_OPCODE => {
+                self.xdg.remove_xdg_surface(msg.object_id);
+                self.objects.remove(&msg.object_id);
+            }
+            XDG_SURFACE_GET_TOPLEVEL_OPCODE if msg.payload.len() >= 4 => {
+                let toplevel_id = read_u32(&msg.payload, 0)?;
+                if let Some(wl_surface_id) = self.xdg.attach_toplevel(msg.object_id, toplevel_id) {
+                    self.objects.insert(toplevel_id, ObjectKind::XdgToplevel);
+                    let win_id =
+                        wm.create_window(self.client_id, wl_surface_id, msg.object_id, toplevel_id);
+                    let serial = self.xdg.next_serial();
+                    send_initial_configure(stream, msg.object_id, toplevel_id, serial)?;
+                    println!(
+                        "    [xdg_surface::get_toplevel] win={win_id}, toplevel={toplevel_id}, serial={serial}"
+                    );
+                }
+            }
+            XDG_SURFACE_GET_POPUP_OPCODE if msg.payload.len() >= 12 => {
+                let popup_id = read_u32(&msg.payload, 0)?;
+                self.objects.insert(popup_id, ObjectKind::XdgPopup);
+                let serial = self.xdg.next_serial();
+                send_popup_configure(stream, msg.object_id, popup_id, serial)?;
+            }
+            XDG_SURFACE_SET_WINDOW_GEOMETRY_OPCODE if msg.payload.len() >= 16 => {
+                if let Some(info) = self.xdg.surfaces.get_mut(&msg.object_id) {
+                    info.geometry = Some((
+                        read_i32(&msg.payload, 0)?,
+                        read_i32(&msg.payload, 4)?,
+                        read_i32(&msg.payload, 8)?,
+                        read_i32(&msg.payload, 12)?,
+                    ));
+                }
+            }
+            XDG_SURFACE_ACK_CONFIGURE_OPCODE if msg.payload.len() >= 4 => {
+                let serial = read_u32(&msg.payload, 0)?;
+                if let Some(info) = self.xdg.surfaces.get_mut(&msg.object_id) {
+                    info.acked_serial = Some(serial);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_xdg_toplevel(
+        &mut self,
+        msg: &WaylandMessage,
+        wm: &mut WindowManager,
+    ) -> io::Result<()> {
+        match msg.opcode {
+            XDG_TOPLEVEL_DESTROY_OPCODE => {
+                wm.remove_by_toplevel(self.client_id, msg.object_id);
+                self.xdg.remove_toplevel(msg.object_id);
+                self.objects.remove(&msg.object_id);
+                self.dirty = true;
+            }
+            XDG_TOPLEVEL_SET_TITLE_OPCODE => {
+                if let Some((title, _)) = decode_wl_string(&msg.payload) {
+                    println!("    [xdg_toplevel::set_title] '{title}'");
+                    wm.set_title(self.client_id, msg.object_id, title);
+                    self.dirty = true;
+                }
+            }
+            XDG_TOPLEVEL_SET_APP_ID_OPCODE => {
+                if let Some((app_id, _)) = decode_wl_string(&msg.payload) {
+                    wm.set_app_id(self.client_id, msg.object_id, app_id);
+                }
+            }
+            XDG_TOPLEVEL_SET_MAXIMIZED_OPCODE => {
+                wm.set_state_by_toplevel(self.client_id, msg.object_id, WindowState::Maximized);
+            }
+            XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE => {
+                wm.set_state_by_toplevel(self.client_id, msg.object_id, WindowState::Normal);
+            }
+            XDG_TOPLEVEL_SET_MINIMIZED_OPCODE => {
+                wm.set_state_by_toplevel(self.client_id, msg.object_id, WindowState::Minimized);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn read_u32(buf: &[u8], offset: usize) -> io::Result<u32> {
+    let bytes: [u8; 4] = buf
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "u32 truncado"))?;
+    Ok(u32::from_ne_bytes(bytes))
+}
+
+fn read_i32(buf: &[u8], offset: usize) -> io::Result<i32> {
+    let bytes: [u8; 4] = buf
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "i32 truncado"))?;
+    Ok(i32::from_ne_bytes(bytes))
+}
+
+/// Anuncia una interfaz global al cliente mediante `wl_registry::global`.
+pub fn announce_global(
+    stream: &UnixStream,
+    registry_id: u32,
+    name: u32,
+    interface: &str,
+    version: u32,
+) -> io::Result<()> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&name.to_ne_bytes());
+    payload.extend_from_slice(&encode_wl_string(interface));
+    payload.extend_from_slice(&version.to_ne_bytes());
+
+    let event = WaylandMessage::serialize(registry_id, WL_REGISTRY_GLOBAL_EVENT, &payload);
+    send_msg(stream, &event, &[])?;
+    Ok(())
+}
+
+/// Envía `wl_callback::done` para responder a `wl_display::sync`.
+pub fn send_callback_done(stream: &UnixStream, callback_id: u32, serial: u32) -> io::Result<()> {
+    let event = WaylandMessage::serialize(callback_id, WL_CALLBACK_DONE_EVENT, &serial.to_ne_bytes());
+    send_msg(stream, &event, &[])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::recv_msg;
+
+    #[test]
+    fn registry_bind_wl_shm_emits_formats() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+
+        let raw_reg = WaylandMessage::serialize(
+            WL_DISPLAY_ID,
+            WL_DISPLAY_GET_REGISTRY_OPCODE,
+            &2u32.to_ne_bytes(),
+        );
+        let get_reg = WaylandMessage::parse(&raw_reg).unwrap();
+        state.handle_message(&server_sock, &get_reg, &mut wm).unwrap();
+        assert_eq!(state.objects.get(&2), Some(&ObjectKind::Registry));
+
+        let mut bind_payload = Vec::new();
+        bind_payload.extend_from_slice(&2u32.to_ne_bytes());
+        bind_payload.extend_from_slice(&encode_wl_string("wl_shm"));
+        bind_payload.extend_from_slice(&1u32.to_ne_bytes());
+        bind_payload.extend_from_slice(&3u32.to_ne_bytes());
+
+        let raw_bind = WaylandMessage::serialize(2, WL_REGISTRY_BIND_OPCODE, &bind_payload);
+        let bind_msg = WaylandMessage::parse(&raw_bind).unwrap();
+        state.handle_message(&server_sock, &bind_msg, &mut wm).unwrap();
+        assert_eq!(state.objects.get(&3), Some(&ObjectKind::Shm));
+
+        let mut buf = [0u8; 512];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let mut cursor = 0;
+        let mut formats = Vec::new();
+        while cursor < n {
+            let ev = WaylandMessage::parse(&buf[cursor..n]).unwrap();
+            if ev.object_id == 3 && ev.opcode == shm::WL_SHM_FORMAT_EVENT {
+                formats.push(u32::from_ne_bytes(ev.payload[0..4].try_into().unwrap()));
+            }
+            cursor += ev.size;
+        }
+        assert_eq!(formats, vec![WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888]);
+    }
+
+    #[test]
+    fn xdg_toplevel_registers_window_and_title() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+
+        state.objects.insert(10, ObjectKind::Compositor);
+        state.objects.insert(11, ObjectKind::XdgWmBase);
+
+        let raw_surf = WaylandMessage::serialize(
+            10,
+            WL_COMPOSITOR_CREATE_SURFACE_OPCODE,
+            &20u32.to_ne_bytes(),
+        );
+        let create_surf = WaylandMessage::parse(&raw_surf).unwrap();
+        state
+            .handle_message(&server_sock, &create_surf, &mut wm)
+            .unwrap();
+
+        let mut get_xdg = Vec::new();
+        get_xdg.extend_from_slice(&21u32.to_ne_bytes());
+        get_xdg.extend_from_slice(&20u32.to_ne_bytes());
+        let raw_xdg = WaylandMessage::serialize(
+            11,
+            XDG_WM_BASE_GET_XDG_SURFACE_OPCODE,
+            &get_xdg,
+        );
+        let get_xdg_msg = WaylandMessage::parse(&raw_xdg).unwrap();
+        state
+            .handle_message(&server_sock, &get_xdg_msg, &mut wm)
+            .unwrap();
+
+        let raw_tl = WaylandMessage::serialize(
+            21,
+            XDG_SURFACE_GET_TOPLEVEL_OPCODE,
+            &22u32.to_ne_bytes(),
+        );
+        let get_tl = WaylandMessage::parse(&raw_tl).unwrap();
+        state.handle_message(&server_sock, &get_tl, &mut wm).unwrap();
+
+        let raw_title = WaylandMessage::serialize(
+            22,
+            XDG_TOPLEVEL_SET_TITLE_OPCODE,
+            &encode_wl_string("XTerm"),
+        );
+        let set_title = WaylandMessage::parse(&raw_title).unwrap();
+        state
+            .handle_message(&server_sock, &set_title, &mut wm)
+            .unwrap();
+
+        assert_eq!(wm.windows.len(), 1);
+        assert_eq!(wm.windows[0].title, "XTerm");
+        assert_eq!(wm.windows[0].client_id, 1);
+        assert_eq!(wm.windows[0].surface_id, 20);
+
+        let mut buf = [0u8; 512];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        assert!(n > 0);
+    }
+
+    #[test]
+    fn bind_wl_seat_emits_capabilities_and_name() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+
+        state.objects.insert(2, ObjectKind::Registry);
+
+        let mut bind_payload = Vec::new();
+        bind_payload.extend_from_slice(&4u32.to_ne_bytes());
+        bind_payload.extend_from_slice(&encode_wl_string("wl_seat"));
+        bind_payload.extend_from_slice(&5u32.to_ne_bytes());
+        bind_payload.extend_from_slice(&7u32.to_ne_bytes());
+
+        let raw_bind = WaylandMessage::serialize(2, WL_REGISTRY_BIND_OPCODE, &bind_payload);
+        let bind_msg = WaylandMessage::parse(&raw_bind).unwrap();
+        state.handle_message(&server_sock, &bind_msg, &mut wm).unwrap();
+        assert_eq!(state.objects.get(&7), Some(&ObjectKind::Seat));
+
+        let mut buf = [0u8; 256];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev1 = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!(ev1.object_id, 7);
+        assert_eq!(ev1.opcode, seat::WL_SEAT_CAPABILITIES_EVENT);
+        assert_eq!(u32::from_ne_bytes(ev1.payload[0..4].try_into().unwrap()), 3);
+
+        let ev2 = WaylandMessage::parse(&buf[ev1.size..n]).unwrap();
+        assert_eq!(ev2.object_id, 7);
+        assert_eq!(ev2.opcode, seat::WL_SEAT_NAME_EVENT);
+    }
+
+    #[test]
+    fn xdg_decoration_negotiates_server_side() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        state.objects.insert(30, ObjectKind::DecorationManager);
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&31u32.to_ne_bytes());
+        payload.extend_from_slice(&22u32.to_ne_bytes());
+        let raw_deco = WaylandMessage::serialize(
+            30,
+            ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE,
+            &payload,
+        );
+        let msg = WaylandMessage::parse(&raw_deco).unwrap();
+        state.handle_message(&server_sock, &msg, &mut wm).unwrap();
+        assert_eq!(state.objects.get(&31), Some(&ObjectKind::ToplevelDecoration));
+
+        let mut buf = [0u8; 64];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!(ev.object_id, 31);
+        assert_eq!(ev.opcode, xdg::ZXDG_TOPLEVEL_DECORATION_CONFIGURE_EVENT);
+        assert_eq!(
+            u32::from_ne_bytes(ev.payload[0..4].try_into().unwrap()),
+            xdg::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
+        );
+    }
+
+    #[test]
+    fn xdg_decoration_set_mode_latches_xdg_configure() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+
+        state.objects.insert(20, ObjectKind::Surface);
+        state.objects.insert(21, ObjectKind::XdgSurface);
+        state.objects.insert(30, ObjectKind::DecorationManager);
+        state.xdg.register_xdg_surface(21, 20);
+        state.xdg.attach_toplevel(21, 22);
+        state.objects.insert(22, ObjectKind::XdgToplevel);
+
+        let mut get_deco = Vec::new();
+        get_deco.extend_from_slice(&31u32.to_ne_bytes());
+        get_deco.extend_from_slice(&22u32.to_ne_bytes());
+        let raw_get = WaylandMessage::serialize(
+            30,
+            ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE,
+            &get_deco,
+        );
+        state
+            .handle_message(&server_sock, &WaylandMessage::parse(&raw_get).unwrap(), &mut wm)
+            .unwrap();
+
+        let raw_set = WaylandMessage::serialize(
+            31,
+            ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE,
+            &xdg::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE.to_ne_bytes(),
+        );
+        state
+            .handle_message(&server_sock, &WaylandMessage::parse(&raw_set).unwrap(), &mut wm)
+            .unwrap();
+
+        let mut buf = [0u8; 256];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let mut offset = 0;
+        let mut saw_xdg_configure = false;
+        while offset < n {
+            let ev = WaylandMessage::parse(&buf[offset..n]).unwrap();
+            if ev.object_id == 21 && ev.opcode == xdg::XDG_SURFACE_CONFIGURE_EVENT {
+                saw_xdg_configure = true;
+            }
+            offset += ev.size;
+        }
+        assert!(
+            saw_xdg_configure,
+            "set_mode debe emitir xdg_surface::configure para latchear la decoración"
+        );
+    }
+
+    #[test]
+    fn clipboard_set_selection_and_offer_receive_forwards_fd() {
+        let (server_a, _client_a) = UnixStream::pair().expect("UnixStream::pair");
+        let (server_b, client_b) = UnixStream::pair().expect("UnixStream::pair");
+        let (pipe_r, pipe_w) = UnixStream::pair().expect("pipe pair");
+        let mut state_a = ClientState::new(1);
+        let mut state_b = ClientState::new(2);
+        let mut wm = WindowManager::default();
+
+        state_a.objects.insert(10, ObjectKind::DataDeviceManager);
+        let mut create_src = Vec::new();
+        create_src.extend_from_slice(&11u32.to_ne_bytes());
+        state_a
+            .handle_message(
+                &server_a,
+                &WaylandMessage::parse(&WaylandMessage::serialize(10, 0, &create_src)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        let mut get_dev = Vec::new();
+        get_dev.extend_from_slice(&12u32.to_ne_bytes());
+        get_dev.extend_from_slice(&5u32.to_ne_bytes());
+        state_a
+            .handle_message(
+                &server_a,
+                &WaylandMessage::parse(&WaylandMessage::serialize(10, 1, &get_dev)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        state_a
+            .handle_message(
+                &server_a,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    11,
+                    0,
+                    &encode_wl_string("text/plain"),
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        let mut set_sel = Vec::new();
+        set_sel.extend_from_slice(&11u32.to_ne_bytes());
+        set_sel.extend_from_slice(&1u32.to_ne_bytes());
+        state_a
+            .handle_message(
+                &server_a,
+                &WaylandMessage::parse(&WaylandMessage::serialize(12, 1, &set_sel)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        let actions_a = state_a.drain_data_actions();
+        assert_eq!(actions_a.len(), 1);
+        let DataDeviceAction::SetSelection {
+            source_id,
+            mime_types,
+        } = &actions_a[0]
+        else {
+            panic!("esperaba SetSelection");
+        };
+        assert_eq!(*source_id, 11);
+        assert_eq!(mime_types, &vec![String::from("text/plain")]);
+
+        // Cliente B recibe oferta y solicita receive() con FD
+        let offer_id = state_b.alloc_server_id();
+        state_b.objects.insert(offer_id, ObjectKind::DataOffer);
+        state_b.data_offers.insert(offer_id, (1, *source_id));
+        data_device::send_data_device_offer_and_selection(&server_b, 20, offer_id, mime_types)
+            .unwrap();
+
+        let mut buf = [0u8; 256];
+        let (n, _) = recv_msg(&client_b, &mut buf).unwrap();
+        let ev0 = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!(ev0.object_id, 20);
+        assert_eq!(ev0.opcode, data_device::WL_DATA_DEVICE_DATA_OFFER_EVENT);
+
+        state_b.push_fds(vec![pipe_w.into()]);
+        state_b
+            .handle_message(
+                &server_b,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    offer_id,
+                    data_device::WL_DATA_OFFER_RECEIVE_OPCODE,
+                    &encode_wl_string("text/plain"),
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        drop(pipe_r);
+
+        let actions_b = state_b.drain_data_actions();
+        assert_eq!(actions_b.len(), 1);
+        assert!(matches!(
+            actions_b[0],
+            DataDeviceAction::ForwardReceive {
+                target_client_id: 1,
+                source_id: 11,
+                ..
+            }
+        ));
+    }
+}

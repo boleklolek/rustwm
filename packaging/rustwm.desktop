@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=RustWM (Wayland)
+Comment=Pure Rust Wayland Compositor with Rustrix JS scripting
+Exec=/usr/local/bin/rustwm-session
+Type=Application
+DesktopNames=RustWM

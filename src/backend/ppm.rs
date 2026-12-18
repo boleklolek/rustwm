@@ -1,0 +1,443 @@
+//! Backend de pruebas headless que compone el escritorio y lo exporta a `.ppm` (P6).
+//!
+//! Código 100% original escrito desde cero para validar visualmente el renderizado
+//! antes de conectar salida DRM/KMS.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+
+use crate::panel::render_taskbar;
+use crate::protocol::ClientState;
+use crate::wm::{WindowManager, WindowState};
+
+pub const TITLEBAR_HEIGHT: i32 = 22;
+pub const BORDER_WIDTH: i32 = 3;
+
+/// Rectángulo de región sucia (*damage tracking*) para evitar copias completas de pantalla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl DirtyRect {
+    pub fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            w: width as i32,
+            h: height as i32,
+        }
+    }
+
+    pub fn cursor_box(x: i32, y: i32) -> Self {
+        Self { x, y, w: 10, h: 14 }
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = (self.x + self.w).max(other.x + other.w);
+        let y1 = (self.y + self.h).max(other.y + other.h);
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0),
+            h: (y1 - y0).max(0),
+        }
+    }
+}
+
+/// Paleta de colores del escritorio, decoraciones y barra inferior (configurable desde `rustrix`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeConfig {
+    pub desktop_bg: u32,
+    pub titlebar_active: u32,
+    pub titlebar_inactive: u32,
+    pub taskbar_bg: u32,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            desktop_bg: 0xFF2B_5868,
+            titlebar_active: 0xFF1A_4B8C,
+            titlebar_inactive: 0xFF70_7070,
+            taskbar_bg: 0xFFC0_C0C0,
+        }
+    }
+}
+
+/// Framebuffer en memoria (formato interno `0xAARRGGBB` / `u32`).
+#[derive(Debug, Clone)]
+pub struct Framebuffer {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+}
+
+impl Framebuffer {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![0xFF00_0000; (width as usize) * (height as usize)],
+        }
+    }
+
+    pub fn set_pixel(&mut self, x: i32, y: i32, color: u32) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        self.pixels[idx] = color;
+    }
+
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0) as usize;
+        let y0 = y.max(0) as usize;
+        let x1 = (x + w).min(self.width as i32).max(0) as usize;
+        let y1 = (y + h).min(self.height as i32).max(0) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let stride = self.width as usize;
+        for py in y0..y1 {
+            let row = py * stride;
+            self.pixels[row + x0..row + x1].fill(color);
+        }
+    }
+
+    /// Dibuja un borde biselado 3D (elevado si `raised == true`, hundido si `false`).
+    pub fn draw_bevel_rect(&mut self, x: i32, y: i32, w: i32, h: i32, raised: bool) {
+        if w < 2 || h < 2 {
+            return;
+        }
+        let (tl, br) = if raised {
+            (0xFFF2_F2F2, 0xFF40_4040)
+        } else {
+            (0xFF40_4040, 0xFFF2_F2F2)
+        };
+
+        // Borde superior e izquierdo
+        self.fill_rect(x, y, w, 1, tl);
+        self.fill_rect(x, y, 1, h, tl);
+        // Borde inferior y derecho
+        self.fill_rect(x, y + h - 1, w, 1, br);
+        self.fill_rect(x + w - 1, y, 1, h, br);
+    }
+
+    /// Copia un buffer `ARGB8888`/`XRGB8888` del cliente al framebuffer (con clipping previo por fila).
+    pub fn blit_shm_bytes(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        src_w: u32,
+        src_h: u32,
+        stride: u32,
+        bytes: &[u8],
+    ) {
+        let fb_w = self.width as i32;
+        let fb_h = self.height as i32;
+        let sx_start = (-dst_x).max(0) as u32;
+        let sy_start = (-dst_y).max(0) as u32;
+        let sx_end = src_w.min((fb_w - dst_x).max(0) as u32);
+        let sy_end = src_h.min((fb_h - dst_y).max(0) as u32);
+        if sx_start >= sx_end || sy_start >= sy_end {
+            return;
+        }
+
+        let copy_cols = (sx_end - sx_start) as usize;
+        let dst_x0 = (dst_x + sx_start as i32) as usize;
+        let fb_stride = self.width as usize;
+        let src_stride = stride as usize;
+        let src_x_bytes = (sx_start as usize) * 4;
+
+        for sy in sy_start..sy_end {
+            let row_start = (sy as usize) * src_stride + src_x_bytes;
+            let row_end = row_start + copy_cols * 4;
+            if row_end > bytes.len() {
+                break;
+            }
+            let dst_row = ((dst_y + sy as i32) as usize) * fb_stride + dst_x0;
+            let dst_slice = &mut self.pixels[dst_row..dst_row + copy_cols];
+            for (dst_px, src_chunk) in dst_slice
+                .iter_mut()
+                .zip(bytes[row_start..row_end].chunks_exact(4))
+            {
+                let pixel =
+                    u32::from_le_bytes([src_chunk[0], src_chunk[1], src_chunk[2], src_chunk[3]]);
+                *dst_px = pixel | 0xFF00_0000;
+            }
+        }
+    }
+
+    /// Exporta el framebuffer en formato binario PPM (`P6`) de forma atómica.
+    pub fn write_ppm(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        let tmp_path = path.with_extension("ppm.tmp");
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::new(file);
+        writeln!(writer, "P6\n{} {}\n255", self.width, self.height)?;
+
+        let mut rgb = Vec::with_capacity(self.pixels.len() * 3);
+        for &px in &self.pixels {
+            rgb.push(((px >> 16) & 0xFF) as u8);
+            rgb.push(((px >> 8) & 0xFF) as u8);
+            rgb.push((px & 0xFF) as u8);
+        }
+        writer.write_all(&rgb)?;
+        writer.flush()?;
+        drop(writer);
+        std::fs::rename(&tmp_path, path)
+    }
+}
+
+/// Dibuja texto ASCII simple usando una matriz geométrica original de 5x7 píxeles.
+pub fn draw_text_5x7(fb: &mut Framebuffer, x: i32, y: i32, text: &str, color: u32) {
+    let mut cx = x;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    fb.set_pixel(cx + rx, y + ry as i32, color);
+                }
+            }
+        }
+        cx += 6;
+    }
+}
+
+/// Compone el escritorio completo: fondo, ventanas apiladas con marco SSD y barra inferior.
+pub fn render_frame(
+    fb: &mut Framebuffer,
+    wm: &WindowManager,
+    clients: &HashMap<u64, ClientState>,
+    clock_text: &str,
+    theme: &ThemeConfig,
+) {
+    // Fondo de escritorio clásico
+    fb.fill_rect(0, 0, fb.width as i32, fb.height as i32, theme.desktop_bg);
+
+    // Ventanas en orden bottom-to-top (solo workspace activo)
+    for win in &wm.windows {
+        if win.workspace != wm.active_workspace || win.state == WindowState::Minimized {
+            continue;
+        }
+
+        let focused = wm.focused_window == Some(win.id);
+        let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
+            (
+                0,
+                0,
+                fb.width as i32 - BORDER_WIDTH * 2,
+                fb.height as i32 - 28 - TITLEBAR_HEIGHT - BORDER_WIDTH * 2,
+            )
+        } else {
+            (win.x, win.y, win.width as i32, win.height as i32)
+        };
+
+        let frame_w = cw + BORDER_WIDTH * 2;
+        let frame_h = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
+
+        // Marco exterior
+        fb.fill_rect(wx, wy, frame_w, frame_h, 0xFFC0_C0C0);
+        fb.draw_bevel_rect(wx, wy, frame_w, frame_h, true);
+
+        // Barra de título
+        let tb_x = wx + BORDER_WIDTH;
+        let tb_y = wy + BORDER_WIDTH;
+        let tb_color = if focused {
+            theme.titlebar_active
+        } else {
+            theme.titlebar_inactive
+        };
+        fb.fill_rect(tb_x, tb_y, cw, TITLEBAR_HEIGHT, tb_color);
+        draw_text_5x7(fb, tb_x + 6, tb_y + 7, &win.title, 0xFFFF_FFFF);
+
+        // Botones de ventana: minimizar, maximizar, cerrar (derecha)
+        let btn_size = 16;
+        let btn_y = tb_y + 3;
+        let close_x = tb_x + cw - btn_size - 3;
+        let max_x = close_x - btn_size - 2;
+        let min_x = max_x - btn_size - 2;
+
+        for (bx, sym) in [(min_x, "_"), (max_x, "O"), (close_x, "X")] {
+            fb.fill_rect(bx, btn_y, btn_size, btn_size, 0xFFC0_C0C0);
+            fb.draw_bevel_rect(bx, btn_y, btn_size, btn_size, true);
+            draw_text_5x7(fb, bx + 5, btn_y + 5, sym, 0xFF10_1010);
+        }
+
+        // Área cliente
+        let client_x = wx + BORDER_WIDTH;
+        let client_y = wy + BORDER_WIDTH + TITLEBAR_HEIGHT;
+        fb.fill_rect(client_x, client_y, cw, ch, 0xFF1E_1E1E);
+
+        if let Some(buf_id) = win.buffer_id
+            && let Some(client) = clients.get(&win.client_id)
+            && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
+        {
+            fb.blit_shm_bytes(
+                client_x,
+                client_y,
+                shm_buf.width.min(cw.max(0) as u32),
+                shm_buf.height.min(ch.max(0) as u32),
+                shm_buf.stride,
+                pixels,
+            );
+        }
+    }
+
+    render_taskbar(fb, wm, clock_text, theme.taskbar_bg);
+}
+
+/// Dibuja un puntero de flecha 10x14 original en `(x, y)`.
+#[allow(dead_code)]
+pub fn draw_cursor(fb: &mut Framebuffer, x: i32, y: i32) {
+    const ARROW: [&[u8; 10]; 14] = [
+        b"1000000000",
+        b"1100000000",
+        b"1210000000",
+        b"1221000000",
+        b"1222100000",
+        b"1222210000",
+        b"1222221000",
+        b"1222222100",
+        b"1222222210",
+        b"1222211111",
+        b"1212210000",
+        b"1101221000",
+        b"1001221000",
+        b"0000110000",
+    ];
+
+    for (ry, row) in ARROW.iter().enumerate() {
+        for (rx, &cell) in row.iter().enumerate() {
+            match cell {
+                b'1' => fb.set_pixel(x + rx as i32, y + ry as i32, 0xFF10_1010),
+                b'2' => fb.set_pixel(x + rx as i32, y + ry as i32, 0xFFFF_FFFF),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        ' ' => [0b00000; 7],
+        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::shm::WL_SHM_FORMAT_ARGB8888;
+    use std::fs::OpenOptions;
+    use std::os::fd::OwnedFd;
+
+    #[test]
+    fn render_desktop_and_export_ppm() {
+        let mut fb = Framebuffer::new(320, 240);
+        let mut wm = WindowManager::default();
+        let mut clients = HashMap::new();
+        let mut client = ClientState::new(1);
+
+        // Crear un buffer SHM de 100x60 con gradiente azul/verde
+        let path_shm = std::env::temp_dir().join(format!("rustwm_ppm_shm_{}.bin", std::process::id()));
+        let mut raw = Vec::with_capacity(100 * 60 * 4);
+        for y in 0..60u8 {
+            for x in 0..100u8 {
+                raw.extend_from_slice(&[x.saturating_mul(2), y.saturating_mul(4), 40, 255]);
+            }
+        }
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path_shm)
+                .unwrap();
+            f.write_all(&raw).unwrap();
+            let fd = OwnedFd::from(f);
+            client.shm.create_pool(1, fd, raw.len() as i32).unwrap();
+            client
+                .shm
+                .create_buffer(1, 2, 0, 100, 60, 400, WL_SHM_FORMAT_ARGB8888)
+                .unwrap();
+        }
+        clients.insert(1, client);
+
+        let w1 = wm.create_window(1, 10, 15, 20);
+        wm.set_title(1, 20, "Terminal".to_string());
+        wm.commit_surface(1, 10, Some(120), Some(80));
+
+        let _w2 = wm.create_window(1, 11, 16, 21);
+        wm.set_title(1, 21, "Editor".to_string());
+        wm.attach_buffer(1, 11, Some(2));
+        wm.commit_surface(1, 11, Some(100), Some(60));
+        assert!(wm.focused_window != Some(w1));
+
+        render_frame(&mut fb, &wm, &clients, "15:18", &ThemeConfig::default());
+
+        let ppm_path = std::env::temp_dir().join(format!("rustwm_frame_{}.ppm", std::process::id()));
+        fb.write_ppm(&ppm_path).expect("escribir ppm");
+
+        let written = std::fs::read(&ppm_path).expect("leer ppm");
+        let header = b"P6\n320 240\n255\n";
+        assert!(written.starts_with(header));
+        assert_eq!(written.len(), header.len() + 320 * 240 * 3);
+
+        let _ = std::fs::remove_file(path_shm);
+        let _ = std::fs::remove_file(ppm_path);
+    }
+}

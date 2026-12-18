@@ -1,0 +1,208 @@
+//! Implementación de `xdg_wm_base`, `xdg_surface` y `xdg_toplevel`.
+
+use std::collections::HashMap;
+use std::io;
+use std::os::unix::net::UnixStream;
+
+use crate::wire::{WaylandMessage, send_msg};
+
+pub const XDG_WM_BASE_DESTROY_OPCODE: u16 = 0;
+pub const XDG_WM_BASE_CREATE_POSITIONER_OPCODE: u16 = 1;
+pub const XDG_WM_BASE_GET_XDG_SURFACE_OPCODE: u16 = 2;
+pub const XDG_WM_BASE_PONG_OPCODE: u16 = 3;
+
+pub const XDG_SURFACE_DESTROY_OPCODE: u16 = 0;
+pub const XDG_SURFACE_GET_TOPLEVEL_OPCODE: u16 = 1;
+pub const XDG_SURFACE_GET_POPUP_OPCODE: u16 = 2;
+pub const XDG_SURFACE_SET_WINDOW_GEOMETRY_OPCODE: u16 = 3;
+pub const XDG_SURFACE_ACK_CONFIGURE_OPCODE: u16 = 4;
+pub const XDG_SURFACE_CONFIGURE_EVENT: u16 = 0;
+
+pub const XDG_POPUP_DESTROY_OPCODE: u16 = 0;
+pub const XDG_POPUP_CONFIGURE_EVENT: u16 = 0;
+
+pub const ZXDG_DECORATION_MANAGER_DESTROY_OPCODE: u16 = 0;
+pub const ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE: u16 = 1;
+pub const ZXDG_TOPLEVEL_DECORATION_DESTROY_OPCODE: u16 = 0;
+pub const ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE: u16 = 1;
+pub const ZXDG_TOPLEVEL_DECORATION_UNSET_MODE_OPCODE: u16 = 2;
+pub const ZXDG_TOPLEVEL_DECORATION_CONFIGURE_EVENT: u16 = 0;
+pub const ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE: u32 = 2;
+
+pub const XDG_TOPLEVEL_DESTROY_OPCODE: u16 = 0;
+pub const XDG_TOPLEVEL_SET_TITLE_OPCODE: u16 = 2;
+pub const XDG_TOPLEVEL_SET_APP_ID_OPCODE: u16 = 3;
+pub const XDG_TOPLEVEL_SET_MAXIMIZED_OPCODE: u16 = 9;
+pub const XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE: u16 = 10;
+pub const XDG_TOPLEVEL_SET_MINIMIZED_OPCODE: u16 = 12;
+
+pub const XDG_TOPLEVEL_CONFIGURE_EVENT: u16 = 0;
+pub const XDG_TOPLEVEL_CLOSE_EVENT: u16 = 1;
+pub const XDG_TOPLEVEL_STATE_MAXIMIZED: u32 = 1;
+pub const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct XdgSurfaceInfo {
+    pub wl_surface_id: u32,
+    pub toplevel_id: Option<u32>,
+    pub geometry: Option<(i32, i32, i32, i32)>,
+    pub acked_serial: Option<u32>,
+}
+
+#[derive(Debug)]
+pub struct XdgState {
+    pub surfaces: HashMap<u32, XdgSurfaceInfo>,
+    pub toplevel_to_xdg_surface: HashMap<u32, u32>,
+    pub deco_to_toplevel: HashMap<u32, u32>,
+    next_serial: u32,
+}
+
+impl Default for XdgState {
+    fn default() -> Self {
+        Self {
+            surfaces: HashMap::new(),
+            toplevel_to_xdg_surface: HashMap::new(),
+            deco_to_toplevel: HashMap::new(),
+            next_serial: 1,
+        }
+    }
+}
+
+impl XdgState {
+    pub fn next_serial(&mut self) -> u32 {
+        let s = self.next_serial;
+        self.next_serial += 1;
+        s
+    }
+
+    pub fn register_xdg_surface(&mut self, xdg_surface_id: u32, wl_surface_id: u32) {
+        self.surfaces.insert(
+            xdg_surface_id,
+            XdgSurfaceInfo {
+                wl_surface_id,
+                toplevel_id: None,
+                geometry: None,
+                acked_serial: None,
+            },
+        );
+    }
+
+    pub fn attach_toplevel(&mut self, xdg_surface_id: u32, toplevel_id: u32) -> Option<u32> {
+        let info = self.surfaces.get_mut(&xdg_surface_id)?;
+        info.toplevel_id = Some(toplevel_id);
+        self.toplevel_to_xdg_surface
+            .insert(toplevel_id, xdg_surface_id);
+        Some(info.wl_surface_id)
+    }
+
+    pub fn remove_xdg_surface(&mut self, xdg_surface_id: u32) {
+        if let Some(info) = self.surfaces.remove(&xdg_surface_id)
+            && let Some(tid) = info.toplevel_id
+        {
+            self.toplevel_to_xdg_surface.remove(&tid);
+        }
+    }
+
+    pub fn remove_toplevel(&mut self, toplevel_id: u32) {
+        if let Some(xdg_surface_id) = self.toplevel_to_xdg_surface.remove(&toplevel_id)
+            && let Some(info) = self.surfaces.get_mut(&xdg_surface_id)
+        {
+            info.toplevel_id = None;
+        }
+    }
+}
+
+/// Envía `xdg_toplevel::configure(width, height, states)` seguido de `xdg_surface::configure(serial)`.
+pub fn send_toplevel_configure(
+    stream: &UnixStream,
+    xdg_surface_id: u32,
+    toplevel_id: u32,
+    serial: u32,
+    width: i32,
+    height: i32,
+    maximized: bool,
+) -> io::Result<()> {
+    let mut toplevel_payload = Vec::new();
+    toplevel_payload.extend_from_slice(&width.to_ne_bytes());
+    toplevel_payload.extend_from_slice(&height.to_ne_bytes());
+
+    let mut states = vec![XDG_TOPLEVEL_STATE_ACTIVATED];
+    if maximized {
+        states.push(XDG_TOPLEVEL_STATE_MAXIMIZED);
+    }
+    let state_bytes_len = (states.len() * 4) as u32;
+    toplevel_payload.extend_from_slice(&state_bytes_len.to_ne_bytes());
+    for s in states {
+        toplevel_payload.extend_from_slice(&s.to_ne_bytes());
+    }
+
+    let toplevel_ev =
+        WaylandMessage::serialize(toplevel_id, XDG_TOPLEVEL_CONFIGURE_EVENT, &toplevel_payload);
+    send_msg(stream, &toplevel_ev, &[])?;
+
+    let surface_ev = WaylandMessage::serialize(
+        xdg_surface_id,
+        XDG_SURFACE_CONFIGURE_EVENT,
+        &serial.to_ne_bytes(),
+    );
+    send_msg(stream, &surface_ev, &[])?;
+    Ok(())
+}
+
+/// Envía `xdg_toplevel::configure(640, 480, [ACTIVATED])` inicial.
+pub fn send_initial_configure(
+    stream: &UnixStream,
+    xdg_surface_id: u32,
+    toplevel_id: u32,
+    serial: u32,
+) -> io::Result<()> {
+    send_toplevel_configure(stream, xdg_surface_id, toplevel_id, serial, 640, 480, false)
+}
+
+/// Envía `xdg_toplevel::close` al cliente para cerrar la ventana limpiamente.
+pub fn send_toplevel_close(stream: &UnixStream, toplevel_id: u32) -> io::Result<()> {
+    let ev = WaylandMessage::serialize(toplevel_id, XDG_TOPLEVEL_CLOSE_EVENT, &[]);
+    send_msg(stream, &ev, &[])?;
+    Ok(())
+}
+
+/// Envía `xdg_popup::configure` seguido de `xdg_surface::configure(serial)`.
+pub fn send_popup_configure(
+    stream: &UnixStream,
+    xdg_surface_id: u32,
+    popup_id: u32,
+    serial: u32,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(16);
+    payload.extend_from_slice(&0i32.to_ne_bytes());
+    payload.extend_from_slice(&0i32.to_ne_bytes());
+    payload.extend_from_slice(&200i32.to_ne_bytes());
+    payload.extend_from_slice(&150i32.to_ne_bytes());
+    send_msg(
+        stream,
+        &WaylandMessage::serialize(popup_id, XDG_POPUP_CONFIGURE_EVENT, &payload),
+        &[],
+    )?;
+    send_msg(
+        stream,
+        &WaylandMessage::serialize(
+            xdg_surface_id,
+            XDG_SURFACE_CONFIGURE_EVENT,
+            &serial.to_ne_bytes(),
+        ),
+        &[],
+    )?;
+    Ok(())
+}
+
+/// Envía `zxdg_toplevel_decoration_v1::configure(SERVER_SIDE)`.
+pub fn send_decoration_server_side(stream: &UnixStream, decoration_id: u32) -> io::Result<()> {
+    let ev = WaylandMessage::serialize(
+        decoration_id,
+        ZXDG_TOPLEVEL_DECORATION_CONFIGURE_EVENT,
+        &ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE.to_ne_bytes(),
+    );
+    send_msg(stream, &ev, &[])?;
+    Ok(())
+}
