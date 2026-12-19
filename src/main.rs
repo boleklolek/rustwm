@@ -527,6 +527,7 @@ fn main() -> io::Result<()> {
     let mut streams: HashMap<u64, UnixStream> = HashMap::new();
     let mut clients: HashMap<u64, ClientState> = HashMap::new();
     let mut next_client_id: u64 = 1;
+    let mut prev_focused_x11: Option<u32> = None;
     if eager_xwayland {
         let _ = ensure_xwayland_started(
             &mut xwayland,
@@ -987,6 +988,22 @@ fn main() -> io::Result<()> {
                                         &streams,
                                         &mut clients,
                                     );
+                                    let dragged_id = match prev_drag {
+                                        DragMode::Move { id, .. }
+                                        | DragMode::Resize { id, .. } => id,
+                                    };
+                                    if let Some(w) = wm.windows.iter().find(|w| w.id == dragged_id)
+                                        && let Some(xwin) = w.x11_window
+                                        && let Some(xwl) = xwayland.as_mut()
+                                    {
+                                        xwl.configure_window(
+                                            xwin,
+                                            w.x as i16,
+                                            w.y as i16,
+                                            w.width as u16,
+                                            w.height as u16,
+                                        );
+                                    }
                                 }
                             }
 
@@ -1261,6 +1278,15 @@ fn main() -> io::Result<()> {
                     && prev_kbd_cid != Some(new_cid)
                 {
                     send_clipboard_to_client(new_cid, &clipboard, &streams, &mut clients);
+                }
+                let cur_focused_x11 = wm.focused_window_ref().and_then(|w| w.x11_window);
+                if cur_focused_x11 != prev_focused_x11 {
+                    if let Some(xwin) = cur_focused_x11
+                        && let Some(xwl) = xwayland.as_mut()
+                    {
+                        xwl.set_input_focus(xwin);
+                    }
+                    prev_focused_x11 = cur_focused_x11;
                 }
                 last_clock = current_clock_hhmm();
                 let theme = script_runtime.theme();

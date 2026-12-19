@@ -539,6 +539,23 @@ impl XWaylandManager {
         self.send_x11(&req);
     }
 
+    /// Sincroniza el foco de entrada X11 (`SetInputFocus`, opcode 42) sobre `xwin`.
+    pub fn set_input_focus(&mut self, xwin: u32) {
+        let _ = self.alloc_seq();
+        let mut req = [0u8; 12];
+        req[0] = 42; // SetInputFocus
+        req[1] = 1; // revert_to = PointerRoot
+        req[2..4].copy_from_slice(&3u16.to_le_bytes());
+        req[4..8].copy_from_slice(&xwin.to_le_bytes());
+        req[8..12].copy_from_slice(&0u32.to_le_bytes()); // CurrentTime
+        self.send_x11(&req);
+    }
+
+    /// Actualiza posición y tamaño de una ventana X11 (`ConfigureWindow`).
+    pub fn configure_window(&mut self, xwin: u32, x: i16, y: i16, w: u16, h: u16) {
+        self.send_configure_window(xwin, x, y, w.max(1), h.max(1), 0x0F);
+    }
+
     /// Cierra una ventana X11 enviando `WM_DELETE_WINDOW` (`SendEvent`) o `DestroyWindow`.
     pub fn close_window(&mut self, xwin: u32) {
         if let (Some(wm_protocols), Some(wm_delete)) =
@@ -644,5 +661,12 @@ mod tests {
                 height: 480,
             }]
         );
+
+        mgr.set_input_focus(0x200);
+        mgr.configure_window(0x200, 100, 80, 800, 600);
+        let mut out_bytes = [0u8; 128];
+        server.set_nonblocking(true).unwrap();
+        let n = server.read(&mut out_bytes).unwrap();
+        assert!(n >= 40);
     }
 }

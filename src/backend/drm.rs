@@ -34,7 +34,7 @@ const fn drm_iowr<T>(nr: usize) -> usize {
 }
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct DrmModeModeInfo {
     clock: u32,
     hdisplay: u16,
@@ -318,6 +318,7 @@ pub struct DrmConnectorHead {
     pub width: i32,
     pub height: i32,
     pub refresh_mhz: i32,
+    mode: DrmModeModeInfo,
 }
 
 pub struct DrmOutput {
@@ -326,6 +327,7 @@ pub struct DrmOutput {
     connector_id: u32,
     pub heads: Vec<DrmConnectorHead>,
     buffers: [DrmDumbBuffer; 2],
+    secondary_buffers: Vec<DrmDumbBuffer>,
     cursor_buf: Option<DrmDumbBuffer>,
     hw_cursor: bool,
     back: usize,
@@ -465,6 +467,7 @@ impl DrmOutput {
                     width: w,
                     height: h,
                     refresh_mhz: refresh,
+                    mode,
                 });
                 next_x += w;
             }
@@ -493,6 +496,36 @@ impl DrmOutput {
         drm_ioctl(fd, drm_iowr::<DrmModeCrtc>(0xA2), &mut crtc)?;
 
         let (cursor_buf, hw_cursor) = Self::init_hw_cursor(fd, crtc_id);
+        let mut secondary_buffers = Vec::new();
+        for head in heads.iter().skip(1) {
+            if let Ok(sec_buf) =
+                DrmDumbBuffer::allocate(fd, head.width.max(1) as u32, head.height.max(1) as u32)
+            {
+                let mut sec_conn = head.connector_id;
+                let mut sec_crtc = DrmModeCrtc {
+                    set_connectors_ptr: ptr::addr_of_mut!(sec_conn) as u64,
+                    count_connectors: 1,
+                    crtc_id: head.crtc_id,
+                    fb_id: sec_buf.fb_id,
+                    mode_valid: 1,
+                    mode: head.mode,
+                    ..Default::default()
+                };
+                let _ = drm_ioctl(fd, drm_iowr::<DrmModeCrtc>(0xA2), &mut sec_crtc);
+                secondary_buffers.push(sec_buf);
+            }
+        }
+
+        let total_w = heads
+            .iter()
+            .map(|h| (h.x + h.width).max(1) as u32)
+            .max()
+            .unwrap_or(width);
+        let total_h = heads
+            .iter()
+            .map(|h| (h.y + h.height).max(1) as u32)
+            .max()
+            .unwrap_or(height);
 
         Ok(Self {
             file,
@@ -500,6 +533,7 @@ impl DrmOutput {
             connector_id,
             heads,
             buffers: [buf0, buf1],
+            secondary_buffers,
             cursor_buf,
             hw_cursor,
             back: 1,
@@ -507,8 +541,8 @@ impl DrmOutput {
             pending_damage: None,
             prev_damage: DirtyRect::full(width, height),
             gbm_fbs: Vec::new(),
-            width,
-            height,
+            width: total_w,
+            height: total_h,
             mode: chosen_mode,
         })
     }
@@ -665,6 +699,39 @@ impl DrmOutput {
         }
 
         let fd = self.file.as_raw_fd();
+        for (head, sec_buf) in self.heads.iter().skip(1).zip(self.secondary_buffers.iter()) {
+            let hx = head.x.max(0) as usize;
+            let hy = head.y.max(0) as usize;
+            let hw = (head.width.max(0) as usize).min(fb_stride.saturating_sub(hx));
+            let hh = (head.height.max(0) as usize).min((fb.height as usize).saturating_sub(hy));
+            let sec_pitch = sec_buf.pitch as usize;
+            for row in 0..hh {
+                let src_start = (hy + row) * fb_stride + hx;
+                let dst_off = row * sec_pitch;
+                if dst_off + hw * 4 <= sec_buf.map_size && src_start + hw <= fb.pixels.len() {
+                    // SAFETY: `dst_off + hw * 4 <= sec_buf.map_size` sobre buffer DRM mapeado.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            fb.pixels[src_start..src_start + hw].as_ptr(),
+                            sec_buf.map_ptr.add(dst_off).cast::<u32>(),
+                            hw,
+                        );
+                    }
+                }
+            }
+            let mut sec_conn = head.connector_id;
+            let mut sec_crtc = DrmModeCrtc {
+                set_connectors_ptr: ptr::addr_of_mut!(sec_conn) as u64,
+                count_connectors: 1,
+                crtc_id: head.crtc_id,
+                fb_id: sec_buf.fb_id,
+                mode_valid: 1,
+                mode: head.mode,
+                ..Default::default()
+            };
+            let _ = drm_ioctl(fd, drm_iowr::<DrmModeCrtc>(0xA2), &mut sec_crtc);
+        }
+
         let mut flip = DrmModeCrtcPageFlip {
             crtc_id: self.crtc_id,
             fb_id: buf.fb_id,
@@ -742,6 +809,22 @@ impl DrmOutput {
             self.gbm_fbs.push((handle, fb_cmd.fb_id));
             fb_cmd.fb_id
         };
+
+        for head in self.heads.iter().skip(1) {
+            let mut sec_conn = head.connector_id;
+            let mut sec_crtc = DrmModeCrtc {
+                set_connectors_ptr: ptr::addr_of_mut!(sec_conn) as u64,
+                count_connectors: 1,
+                crtc_id: head.crtc_id,
+                fb_id,
+                x: head.x.max(0) as u32,
+                y: head.y.max(0) as u32,
+                mode_valid: 1,
+                mode: head.mode,
+                ..Default::default()
+            };
+            let _ = drm_ioctl(fd, drm_iowr::<DrmModeCrtc>(0xA2), &mut sec_crtc);
+        }
 
         let flags = DRM_MODE_PAGE_FLIP_EVENT | if async_flip { DRM_MODE_PAGE_FLIP_ASYNC } else { 0 };
         let mut flip = DrmModeCrtcPageFlip {
