@@ -19,6 +19,7 @@ pub struct Surface {
     pub buffer_scale: i32,
     pub viewport_src: Option<(f32, f32, f32, f32)>,
     pub viewport_dst: Option<(i32, i32)>,
+    pub async_tearing: bool,
 }
 
 impl Default for Surface {
@@ -30,6 +31,7 @@ impl Default for Surface {
             buffer_scale: 1,
             viewport_src: None,
             viewport_dst: None,
+            async_tearing: false,
         }
     }
 }

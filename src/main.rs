@@ -1261,11 +1261,33 @@ fn main() -> io::Result<()> {
                 let theme = script_runtime.theme();
 
                 if let Some(ref mut gpu) = gpu_renderer {
-                    let locked_bo = gpu.render_scene(&wm, &clients, &theme, &last_clock, &mut fb);
+                    let locked_bo = gpu.render_scene_damaged(
+                        &wm,
+                        &clients,
+                        &theme,
+                        &last_clock,
+                        &mut fb,
+                        Some(damage),
+                    );
                     if let Some(drm) = drm_output.as_mut() {
+                        let async_flip = wm
+                            .focused_window_ref()
+                            .filter(|w| w.state == wm::WindowState::Fullscreen)
+                            .and_then(|w| {
+                                clients
+                                    .get(&w.client_id)
+                                    .and_then(|c| c.surfaces.surfaces.get(&w.surface_id))
+                                    .map(|s| s.async_tearing)
+                            })
+                            .unwrap_or(false);
                         let ok = locked_bo.is_some_and(|(handle, stride)| {
-                            drm.present_gbm_bo(handle, stride, Some((cursor_x, cursor_y)))
-                                .is_ok()
+                            drm.present_gbm_bo_ex(
+                                handle,
+                                stride,
+                                Some((cursor_x, cursor_y)),
+                                async_flip,
+                            )
+                            .is_ok()
                         });
                         if !ok {
                             render_frame(&mut fb, &wm, &clients, &last_clock, &theme);

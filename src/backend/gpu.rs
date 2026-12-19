@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr;
 
-use crate::backend::ppm::{Framebuffer, ThemeConfig};
+use crate::backend::ppm::{DirtyRect, Framebuffer, ThemeConfig};
 use crate::panel::render_taskbar;
 use crate::protocol::ClientState;
 use crate::wm::layout::{
@@ -60,6 +60,7 @@ const GL_TRIANGLE_STRIP: u32 = 0x0005;
 const GL_FLOAT: u32 = 0x1406;
 const GL_FALSE: u8 = 0;
 const GL_BLEND: u32 = 0x0BE2;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_SRC_ALPHA: u32 = 0x0302;
 const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
@@ -150,6 +151,8 @@ type FnGlTexImage2D =
 type FnGlUniform1i = unsafe extern "C" fn(i32, i32);
 type FnGlUniform4f = unsafe extern "C" fn(i32, f32, f32, f32, f32);
 type FnGlEnable = unsafe extern "C" fn(u32);
+type FnGlDisable = unsafe extern "C" fn(u32);
+type FnGlScissor = unsafe extern "C" fn(i32, i32, i32, i32);
 type FnGlBlendFunc = unsafe extern "C" fn(u32, u32);
 type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type FnEglCreateImageKhr =
@@ -226,7 +229,10 @@ pub struct GpuRenderer {
     fn_gl_uniform_1i: FnGlUniform1i,
     fn_gl_uniform_4f: FnGlUniform4f,
     fn_gl_enable: FnGlEnable,
+    fn_gl_disable: FnGlDisable,
+    fn_gl_scissor: FnGlScissor,
     fn_gl_blend_func: FnGlBlendFunc,
+    prev_damage: Option<DirtyRect>,
 }
 
 impl GpuRenderer {
@@ -343,6 +349,8 @@ impl GpuRenderer {
             let fn_gl_uniform_1i: FnGlUniform1i = load_sym(lib_gles, b"glUniform1i\0")?;
             let fn_gl_uniform_4f: FnGlUniform4f = load_sym(lib_gles, b"glUniform4f\0")?;
             let fn_gl_enable: FnGlEnable = load_sym(lib_gles, b"glEnable\0")?;
+            let fn_gl_disable: FnGlDisable = load_sym(lib_gles, b"glDisable\0")?;
+            let fn_gl_scissor: FnGlScissor = load_sym(lib_gles, b"glScissor\0")?;
             let fn_gl_blend_func: FnGlBlendFunc = load_sym(lib_gles, b"glBlendFunc\0")?;
             let fn_egl_get_proc_address: Option<FnEglGetProcAddress> =
                 load_sym(lib_egl, b"eglGetProcAddress\0").ok();
@@ -658,7 +666,10 @@ impl GpuRenderer {
                 fn_gl_uniform_1i,
                 fn_gl_uniform_4f,
                 fn_gl_enable,
+                fn_gl_disable,
+                fn_gl_scissor,
                 fn_gl_blend_func,
+                prev_damage: None,
             })
         }
     }
@@ -948,6 +959,7 @@ impl GpuRenderer {
     }
 
     /// Composición acelerada por GPU por ventana (texturas cacheadas + marcos SSD + taskbar).
+    #[allow(dead_code)]
     pub fn render_scene(
         &mut self,
         wm: &WindowManager,
@@ -956,12 +968,49 @@ impl GpuRenderer {
         clock_text: &str,
         ui_fb: &mut Framebuffer,
     ) -> Option<(u32, u32)> {
+        self.render_scene_damaged(wm, clients, theme, clock_text, ui_fb, None)
+    }
+
+    /// Composición acelerada por GPU con `glScissor` para damage tracking incremental.
+    pub fn render_scene_damaged(
+        &mut self,
+        wm: &WindowManager,
+        clients: &HashMap<u64, ClientState>,
+        theme: &ThemeConfig,
+        clock_text: &str,
+        ui_fb: &mut Framebuffer,
+        damage: Option<DirtyRect>,
+    ) -> Option<(u32, u32)> {
+        let effective_damage = match (damage, self.prev_damage) {
+            (Some(d), Some(p)) => Some(d.union(p)),
+            (Some(d), None) => Some(d),
+            (None, _) => None,
+        };
+        self.prev_damage = damage;
+
         let r = ((theme.desktop_bg >> 16) & 0xFF) as f32 / 255.0;
         let g = ((theme.desktop_bg >> 8) & 0xFF) as f32 / 255.0;
         let b = (theme.desktop_bg & 0xFF) as f32 / 255.0;
+        let mut scissor_active = false;
         unsafe {
             (self.fn_gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
             (self.fn_gl_viewport)(0, 0, self.width as i32, self.height as i32);
+            if let Some(d) = effective_damage
+                && (d.w < self.width as i32 || d.h < self.height as i32)
+            {
+                let x0 = d.x.max(0);
+                let y0 = d.y.max(0);
+                let x1 = (d.x + d.w).min(self.width as i32);
+                let y1 = (d.y + d.h).min(self.height as i32);
+                let sw = (x1 - x0).max(0);
+                let sh = (y1 - y0).max(0);
+                if sw > 0 && sh > 0 {
+                    let gl_y = self.height as i32 - (y0 + sh);
+                    (self.fn_gl_enable)(GL_SCISSOR_TEST);
+                    (self.fn_gl_scissor)(x0, gl_y, sw, sh);
+                    scissor_active = true;
+                }
+            }
             (self.fn_gl_enable)(GL_BLEND);
             (self.fn_gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             (self.fn_gl_clear_color)(r, g, b, 1.0);
@@ -1240,6 +1289,9 @@ impl GpuRenderer {
             }
         }
 
+        if scissor_active {
+            unsafe { (self.fn_gl_disable)(GL_SCISSOR_TEST) };
+        }
         if self.egl_surface.is_null() {
             return None;
         }

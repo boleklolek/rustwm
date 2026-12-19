@@ -26,6 +26,7 @@ const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_MODE_CURSOR_BO: u32 = 0x01;
 const DRM_MODE_CURSOR_MOVE: u32 = 0x02;
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02;
 const CURSOR_DIM: u32 = 64;
 
 const fn drm_iowr<T>(nr: usize) -> usize {
@@ -699,11 +700,23 @@ impl DrmOutput {
     }
 
     /// Registra (si es necesario) un `gbm_bo` como framebuffer DRM y lo presenta vía `PAGE_FLIP`/`SETCRTC`.
+    #[allow(dead_code)]
     pub fn present_gbm_bo(
         &mut self,
         handle: u32,
         stride: u32,
         cursor: Option<(i32, i32)>,
+    ) -> io::Result<()> {
+        self.present_gbm_bo_ex(handle, stride, cursor, false)
+    }
+
+    /// Igual que `present_gbm_bo`, permitiendo `DRM_MODE_PAGE_FLIP_ASYNC` (tearing/VRR) con fallback a vsync.
+    pub fn present_gbm_bo_ex(
+        &mut self,
+        handle: u32,
+        stride: u32,
+        cursor: Option<(i32, i32)>,
+        async_flip: bool,
     ) -> io::Result<()> {
         if let Some((cx, cy)) = cursor {
             let _ = self.move_cursor(cx, cy);
@@ -726,14 +739,22 @@ impl DrmOutput {
             fb_cmd.fb_id
         };
 
+        let flags = DRM_MODE_PAGE_FLIP_EVENT | if async_flip { DRM_MODE_PAGE_FLIP_ASYNC } else { 0 };
         let mut flip = DrmModeCrtcPageFlip {
             crtc_id: self.crtc_id,
             fb_id,
-            flags: DRM_MODE_PAGE_FLIP_EVENT,
+            flags,
             reserved: 0,
             user_data: 0,
         };
-        match drm_ioctl(fd, drm_iowr::<DrmModeCrtcPageFlip>(0xB0), &mut flip) {
+        let res = drm_ioctl(fd, drm_iowr::<DrmModeCrtcPageFlip>(0xB0), &mut flip);
+        let res = if res.is_err() && async_flip {
+            flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
+            drm_ioctl(fd, drm_iowr::<DrmModeCrtcPageFlip>(0xB0), &mut flip)
+        } else {
+            res
+        };
+        match res {
             Ok(()) => {
                 self.flip_pending = true;
                 Ok(())

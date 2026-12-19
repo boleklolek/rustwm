@@ -313,6 +313,110 @@ impl ClientState {
                     self.objects.remove(&msg.object_id);
                 }
             }
+            ObjectKind::TextInputManager => match msg.opcode {
+                0 => {
+                    self.objects.remove(&msg.object_id);
+                }
+                1 if msg.payload.len() >= 8 => {
+                    let ti_id = read_u32(&msg.payload, 0)?;
+                    self.objects.insert(ti_id, ObjectKind::TextInput);
+                    self.text_input_state.insert(ti_id, (false, (0, 0, 0, 0), 0));
+                }
+                _ => {}
+            },
+            ObjectKind::TextInput => match msg.opcode {
+                0 => {
+                    self.text_input_state.remove(&msg.object_id);
+                    self.objects.remove(&msg.object_id);
+                }
+                1 => {
+                    // enable()
+                    if let Some((enabled, _, _)) = self.text_input_state.get_mut(&msg.object_id) {
+                        *enabled = true;
+                    }
+                    if let Some(win) = wm.focused_window_ref()
+                        && win.client_id == self.client_id
+                    {
+                        send_msg(
+                            stream,
+                            &WaylandMessage::serialize(
+                                msg.object_id,
+                                0,
+                                &win.surface_id.to_ne_bytes(),
+                            ),
+                            &[],
+                        )?;
+                    }
+                }
+                2 => {
+                    // disable()
+                    if let Some((enabled, _, _)) = self.text_input_state.get_mut(&msg.object_id) {
+                        *enabled = false;
+                    }
+                    if let Some(win) = wm.focused_window_ref()
+                        && win.client_id == self.client_id
+                    {
+                        send_msg(
+                            stream,
+                            &WaylandMessage::serialize(
+                                msg.object_id,
+                                1,
+                                &win.surface_id.to_ne_bytes(),
+                            ),
+                            &[],
+                        )?;
+                    }
+                }
+                6 if msg.payload.len() >= 16 => {
+                    // set_cursor_rectangle(x, y, width, height)
+                    let x = read_i32(&msg.payload, 0)?;
+                    let y = read_i32(&msg.payload, 4)?;
+                    let w = read_i32(&msg.payload, 8)?;
+                    let h = read_i32(&msg.payload, 12)?;
+                    if let Some((_, rect, _)) = self.text_input_state.get_mut(&msg.object_id) {
+                        *rect = (x, y, w, h);
+                    }
+                }
+                7 => {
+                    // commit() -> done(serial)
+                    if let Some((_, _, serial)) = self.text_input_state.get_mut(&msg.object_id) {
+                        *serial = serial.wrapping_add(1);
+                        send_msg(
+                            stream,
+                            &WaylandMessage::serialize(msg.object_id, 5, &serial.to_ne_bytes()),
+                            &[],
+                        )?;
+                    }
+                }
+                _ => {}
+            },
+            ObjectKind::TearingControlManager => match msg.opcode {
+                0 => {
+                    self.objects.remove(&msg.object_id);
+                }
+                1 if msg.payload.len() >= 8 => {
+                    let tc_id = read_u32(&msg.payload, 0)?;
+                    let surface_id = read_u32(&msg.payload, 4)?;
+                    self.objects.insert(tc_id, ObjectKind::TearingControl);
+                    self.tearing_surfaces.insert(tc_id, surface_id);
+                }
+                _ => {}
+            },
+            ObjectKind::TearingControl => match msg.opcode {
+                0 if msg.payload.len() >= 4 => {
+                    let hint = read_u32(&msg.payload, 0)?;
+                    if let Some(&surface_id) = self.tearing_surfaces.get(&msg.object_id)
+                        && let Some(surf) = self.surfaces.surfaces.get_mut(&surface_id)
+                    {
+                        surf.async_tearing = hint == 1;
+                    }
+                }
+                1 => {
+                    self.tearing_surfaces.remove(&msg.object_id);
+                    self.objects.remove(&msg.object_id);
+                }
+                _ => {}
+            },
             _ => {}
         }
         Ok(())

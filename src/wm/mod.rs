@@ -182,6 +182,11 @@ impl Default for WindowManager {
 }
 
 impl WindowManager {
+    pub fn focused_window_ref(&self) -> Option<&Window> {
+        let fid = self.focused_window?;
+        self.windows.iter().find(|w| w.id == fid)
+    }
+
     pub fn set_screen_size(&mut self, width: i32, height: i32) {
         self.phys_w = width.max(320);
         self.phys_h = height.max(240);

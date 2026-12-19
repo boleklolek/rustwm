@@ -41,6 +41,6 @@ Este documento detalla los hitos completados, el trabajo en curso y las metas fu
 
 ## Fase 5 — Pulido y Rendimiento Avanzado (Largo Plazo)
 
-- [ ] **Damage tracking en GPU:** Evitar re-componer toda la escena GLES2 cuando solo cambia una región o el cursor.
-- [ ] **Soporte IME / Text Input:** Implementar `zwp_text_input_v3` para métodos de entrada complejos.
-- [ ] **Control de tearing y VRR:** Soporte opcional de `wp_tearing_control_manager_v1` y `DRM_MODE_PAGE_FLIP_ASYNC` para juegos en pantalla completa.
+- [x] **Damage tracking en GPU:** Evitar re-componer toda la escena GLES2 cuando solo cambia una región o el cursor.
+- [x] **Soporte IME / Text Input:** Implementar `zwp_text_input_v3` para métodos de entrada complejos.
+- [x] **Control de tearing y VRR:** Soporte opcional de `wp_tearing_control_manager_v1` y `DRM_MODE_PAGE_FLIP_ASYNC` para juegos en pantalla completa.

@@ -125,6 +125,10 @@ pub enum ObjectKind {
     ScreencopyFrame,
     XdgOutputManager,
     XdgOutput,
+    TextInputManager,
+    TextInput,
+    TearingControlManager,
+    TearingControl,
 }
 
 /// Estado por cliente conectado al compositor.
@@ -150,6 +154,8 @@ pub struct ClientState {
     pub screencopy_versions: HashMap<u32, u32>,
     pub xdg_output_versions: HashMap<u32, u32>,
     pub output_map: HashMap<u32, usize>,
+    pub text_input_state: HashMap<u32, (bool, (i32, i32, i32, i32), u32)>,
+    pub tearing_surfaces: HashMap<u32, u32>,
     pub screencopy_regions: HashMap<u32, (i32, i32, i32, i32)>,
     pub pending_screencopy: Vec<(u32, u32, (i32, i32, i32, i32))>,
     pub data_device_ids: Vec<u32>,
@@ -191,6 +197,8 @@ impl ClientState {
             screencopy_versions: HashMap::new(),
             xdg_output_versions: HashMap::new(),
             output_map: HashMap::new(),
+            text_input_state: HashMap::new(),
+            tearing_surfaces: HashMap::new(),
             screencopy_regions: HashMap::new(),
             pending_screencopy: Vec::new(),
             data_device_ids: Vec::new(),
@@ -354,7 +362,11 @@ impl ClientState {
             | ObjectKind::ScreencopyManager
             | ObjectKind::ScreencopyFrame
             | ObjectKind::XdgOutputManager
-            | ObjectKind::XdgOutput => {
+            | ObjectKind::XdgOutput
+            | ObjectKind::TextInputManager
+            | ObjectKind::TextInput
+            | ObjectKind::TearingControlManager
+            | ObjectKind::TearingControl => {
                 self.handle_desktop_extension(stream, msg, kind, wm)
             }
         }
@@ -438,6 +450,20 @@ impl ClientState {
                     "zxdg_output_manager_v1",
                     3,
                 )?;
+                announce_global(
+                    stream,
+                    new_registry_id,
+                    18,
+                    "zwp_text_input_manager_v3",
+                    1,
+                )?;
+                announce_global(
+                    stream,
+                    new_registry_id,
+                    19,
+                    "wp_tearing_control_manager_v1",
+                    1,
+                )?;
             }
             _ => {}
         }
@@ -484,6 +510,8 @@ impl ClientState {
             "ext_session_lock_manager_v1" => ObjectKind::SessionLockManager,
             "zwlr_screencopy_manager_v1" => ObjectKind::ScreencopyManager,
             "zxdg_output_manager_v1" => ObjectKind::XdgOutputManager,
+            "zwp_text_input_manager_v3" => ObjectKind::TextInputManager,
+            "wp_tearing_control_manager_v1" => ObjectKind::TearingControlManager,
             _ => return Ok(()),
         };
 
@@ -2186,5 +2214,87 @@ mod tests {
         let cfgs = wm.drain_configures();
         assert!(!cfgs.is_empty());
         assert!(cfgs[0].3 <= 1920 && cfgs[0].3 > 1280);
+    }
+
+    #[test]
+    fn text_input_and_tearing_control() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        state.objects.insert(20, ObjectKind::Surface);
+        state.surfaces.create_surface(20);
+        state.objects.insert(21, ObjectKind::XdgSurface);
+        state.xdg.register_xdg_surface(21, 20);
+        state.objects.insert(22, ObjectKind::XdgToplevel);
+        state.xdg.attach_toplevel(21, 22);
+        let _ = wm.create_window(1, 20, 21, 22);
+
+        // TextInputManager(100) -> get_text_input(101, seat=1)
+        state.objects.insert(100, ObjectKind::TextInputManager);
+        let mut ti_p = Vec::new();
+        ti_p.extend_from_slice(&101u32.to_ne_bytes());
+        ti_p.extend_from_slice(&1u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(100, 1, &ti_p)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        // enable() + set_cursor_rectangle(10, 20, 2, 16) + commit()
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(101, 1, &[])).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        let mut rect_p = Vec::new();
+        for v in [10i32, 20, 2, 16] {
+            rect_p.extend_from_slice(&v.to_ne_bytes());
+        }
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(101, 6, &rect_p)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(101, 7, &[])).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        let mut buf = [0u8; 256];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev1 = WaylandMessage::parse(&buf[..n]).unwrap();
+        let ev2 = WaylandMessage::parse(&buf[ev1.size..n]).unwrap();
+        assert_eq!((ev1.object_id, ev1.opcode), (101, 0)); // enter(surface=20)
+        assert_eq!((ev2.object_id, ev2.opcode), (101, 5)); // done(serial=1)
+
+        // TearingControlManager(110) -> get_tearing_control(111, surface=20) -> set_presentation_hint(1)
+        state.objects.insert(110, ObjectKind::TearingControlManager);
+        let mut tc_p = Vec::new();
+        tc_p.extend_from_slice(&111u32.to_ne_bytes());
+        tc_p.extend_from_slice(&20u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(110, 1, &tc_p)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(111, 0, &1u32.to_ne_bytes()))
+                    .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert!(state.surfaces.surfaces.get(&20).unwrap().async_tearing);
     }
 }
