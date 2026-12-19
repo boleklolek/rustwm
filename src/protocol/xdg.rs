@@ -162,6 +162,51 @@ impl XdgState {
             info.toplevel_id = None;
         }
     }
+
+    /// Devuelve los popups asociados a `root_xdg_surface_id` (incluyendo submenús anidados),
+    /// ordenados por `popup_id` ascendente con coordenadas relativas al área cliente raíz.
+    pub fn collect_window_popups(
+        &self,
+        root_xdg_surface_id: u32,
+    ) -> Vec<(u32, u32, (i32, i32, i32, i32))> {
+        let mut out = Vec::new();
+        for (&popup_id, popup) in &self.popups {
+            let mut rel_x = popup.rect.0;
+            let mut rel_y = popup.rect.1;
+            let mut cur_parent_xdg = popup.parent_xdg_surface_id;
+            let mut belongs = false;
+            for _ in 0..8 {
+                if cur_parent_xdg == root_xdg_surface_id {
+                    belongs = true;
+                    break;
+                }
+                let Some(parent_wl_sid) =
+                    self.surfaces.get(&cur_parent_xdg).map(|s| s.wl_surface_id)
+                else {
+                    break;
+                };
+                let Some(parent_popup) = self
+                    .popups
+                    .values()
+                    .find(|p| p.wl_surface_id == parent_wl_sid)
+                else {
+                    break;
+                };
+                rel_x += parent_popup.rect.0;
+                rel_y += parent_popup.rect.1;
+                cur_parent_xdg = parent_popup.parent_xdg_surface_id;
+            }
+            if belongs {
+                out.push((
+                    popup_id,
+                    popup.wl_surface_id,
+                    (rel_x, rel_y, popup.rect.2, popup.rect.3),
+                ));
+            }
+        }
+        out.sort_unstable_by_key(|&(popup_id, _, _)| popup_id);
+        out
+    }
 }
 
 /// Envía `xdg_toplevel::configure(width, height, states)` seguido de `xdg_surface::configure(serial)`.

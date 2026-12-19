@@ -40,7 +40,8 @@ use protocol::seat::{
 use protocol::xdg::{send_toplevel_close, send_toplevel_configure, send_toplevel_configure_states};
 use script_bridge::{NoopScriptRuntime, RustrixRuntime, ScriptRuntime, WmEvent, dispatch_events};
 use wire::{WaylandMessage, recv_msg, send_msg};
-use wm::{ClickEffect, HitTarget, OutputInfo, SnapSide, WindowManager, WmAction};
+use wm::layout::{BORDER_WIDTH, TITLEBAR_HEIGHT};
+use wm::{ClickEffect, HitTarget, OutputInfo, SnapSide, WindowManager, WindowState, WmAction};
 use xwayland::{XWaylandEvent, XWaylandManager};
 
 fn parse_outputs_spec(spec: &str) -> Vec<OutputInfo> {
@@ -370,6 +371,95 @@ fn dispatch_click_effect(
             true
         }
         ClickEffect::None => false,
+    }
+}
+
+fn hit_test_popup(
+    wm: &WindowManager,
+    clients: &HashMap<u64, ClientState>,
+    x: i32,
+    y: i32,
+) -> Option<(u64, u32, i32, i32)> {
+    if wm.session_locked || wm.menu_open || wm.settings_open || wm.window_menu.is_some() {
+        return None;
+    }
+    for win in wm.windows.iter().rev() {
+        if win.workspace != wm.active_workspace || win.state == WindowState::Minimized {
+            continue;
+        }
+        let (client_x, client_y) = if win.state == WindowState::Fullscreen {
+            (0, 0)
+        } else if win.has_ssd() {
+            (win.x + BORDER_WIDTH, win.y + BORDER_WIDTH + TITLEBAR_HEIGHT)
+        } else {
+            (win.x, win.y)
+        };
+        let Some(client) = clients.get(&win.client_id) else {
+            continue;
+        };
+        let popups = client.xdg.collect_window_popups(win.xdg_surface_id);
+        for (_popup_id, wl_surface_id, rect) in popups.into_iter().rev() {
+            let Some(surf) = client.surfaces.surfaces.get(&wl_surface_id) else {
+                continue;
+            };
+            let (lw, lh) = if let Some(buf_id) = surf.attached_buffer
+                && let Some((shm_buf, _)) = client.shm.buffer_pixels(buf_id)
+            {
+                surf.logical_size(shm_buf.width, shm_buf.height)
+            } else {
+                (rect.2.max(1), rect.3.max(1))
+            };
+            let pw = lw.min(rect.2.max(1));
+            let ph = lh.min(rect.3.max(1));
+            let px = client_x + rect.0;
+            let py = client_y + rect.1;
+            if x >= px && x < px + pw && y >= py && y < py + ph {
+                return Some((win.client_id, wl_surface_id, x - px, y - py));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_pointer_target_motion(
+    target: (u64, u32),
+    surface_x: i32,
+    surface_y: i32,
+    time_ms: u32,
+    hovered_surface: &mut Option<(u64, u32)>,
+    input_serial: &mut u32,
+    streams: &HashMap<u64, UnixStream>,
+    clients: &HashMap<u64, ClientState>,
+) {
+    let Some((stream, client)) = streams.get(&target.0).zip(clients.get(&target.0)) else {
+        return;
+    };
+    if *hovered_surface != Some(target) {
+        if let Some((old_cid, old_sid)) = *hovered_surface
+            && let (Some(old_stream), Some(old_client)) =
+                (streams.get(&old_cid), clients.get(&old_cid))
+        {
+            *input_serial += 1;
+            for &pid in &old_client.pointer_ids {
+                let _ = send_pointer_leave(old_stream, pid, *input_serial, old_sid);
+            }
+        }
+        *hovered_surface = Some(target);
+        *input_serial += 1;
+        for &pid in &client.pointer_ids {
+            let _ = send_pointer_enter(
+                stream,
+                pid,
+                *input_serial,
+                target.1,
+                surface_x,
+                surface_y,
+            );
+        }
+    }
+    for &pid in &client.pointer_ids {
+        let _ = send_pointer_motion(stream, pid, time_ms, surface_x, surface_y);
     }
 }
 
@@ -1083,53 +1173,60 @@ fn main() -> io::Result<()> {
                                 } else {
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
+                            } else if let Some((cid, popup_sid, sx, sy)) =
+                                hit_test_popup(&wm, &clients, cursor_x, cursor_y)
+                            {
+                                send_pointer_target_motion(
+                                    (cid, popup_sid),
+                                    sx,
+                                    sy,
+                                    time_ms,
+                                    &mut hovered_surface,
+                                    &mut input_serial,
+                                    &streams,
+                                    &clients,
+                                );
                             } else if let Some(HitTarget::ClientArea {
                                 id,
                                 surface_x,
                                 surface_y,
                             }) = wm.hit_test(cursor_x, cursor_y, fb_w as i32, fb_h as i32)
                                 && let Some(win) = wm.windows.iter().find(|w| w.id == id)
-                                && let (Some(stream), Some(client)) =
-                                    (streams.get(&win.client_id), clients.get(&win.client_id))
                             {
-                                let target = (win.client_id, win.surface_id);
-                                if hovered_surface != Some(target) {
-                                    if let Some((old_cid, old_sid)) = hovered_surface
-                                        && let (Some(old_stream), Some(old_client)) =
-                                            (streams.get(&old_cid), clients.get(&old_cid))
-                                    {
-                                        input_serial += 1;
-                                        for &pid in &old_client.pointer_ids {
-                                            let _ = send_pointer_leave(
-                                                old_stream,
-                                                pid,
-                                                input_serial,
-                                                old_sid,
-                                            );
-                                        }
-                                    }
-                                    hovered_surface = Some(target);
-                                    input_serial += 1;
-                                    for &pid in &client.pointer_ids {
-                                        let _ = send_pointer_enter(
-                                            stream,
-                                            pid,
-                                            input_serial,
-                                            win.surface_id,
-                                            surface_x,
-                                            surface_y,
-                                        );
-                                    }
-                                }
-                                for &pid in &client.pointer_ids {
-                                    let _ = send_pointer_motion(
-                                        stream, pid, time_ms, surface_x, surface_y,
-                                    );
-                                }
+                                send_pointer_target_motion(
+                                    (win.client_id, win.surface_id),
+                                    surface_x,
+                                    surface_y,
+                                    time_ms,
+                                    &mut hovered_surface,
+                                    &mut input_serial,
+                                    &streams,
+                                    &clients,
+                                );
                             }
                             cursor_dirty = true;
                         }
                         InputAction::PointerButton { button, pressed } => {
+                            if let Some((cid, _, _, _)) =
+                                hit_test_popup(&wm, &clients, cursor_x, cursor_y)
+                            {
+                                if let (Some(stream), Some(client)) =
+                                    (streams.get(&cid), clients.get(&cid))
+                                {
+                                    input_serial += 1;
+                                    for &pid in &client.pointer_ids {
+                                        let _ = send_pointer_button(
+                                            stream,
+                                            pid,
+                                            input_serial,
+                                            time_ms,
+                                            button,
+                                            pressed,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
                             if button == BTN_LEFT as u32 {
                                 if pressed {
                                     if let Some(act) = handle_settings_click(
@@ -1312,6 +1409,15 @@ fn main() -> io::Result<()> {
                                 && wm.handle_menu_scroll(cursor_x, cursor_y, fb_h as i32, value)
                             {
                                 add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                            } else if let Some((cid, _, _, _)) =
+                                hit_test_popup(&wm, &clients, cursor_x, cursor_y)
+                                && let (Some(stream), Some(client)) =
+                                    (streams.get(&cid), clients.get(&cid))
+                            {
+                                let axis = u32::from(horizontal);
+                                for &pid in &client.pointer_ids {
+                                    let _ = send_pointer_axis(stream, pid, time_ms, axis, value);
+                                }
                             } else if let Some(HitTarget::ClientArea { id, .. }) =
                                 wm.hit_test(cursor_x, cursor_y, fb_w as i32, fb_h as i32)
                                 && let Some(win) = wm.windows.iter().find(|w| w.id == id)

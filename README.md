@@ -15,7 +15,7 @@ Incluye decoraciones server-side (SSD) de estilo clásico, barra de tareas infer
 - **Multi-monitor y XWayland:** Detección de múltiples conectores/CRTC en DRM, múltiples `wl_output` / `zxdg_output_v1` y soporte XWayland bajo demanda (`-rootless -wm`).
 - **Gestor de ventanas y panel:**
   - Ventanas apiladas con bordes de redimensionamiento, barra de título con minimizar/maximizar/cerrar, snapping lateral y pantalla completa sin bordes.
-  - Barra de tareas inferior con botón Inicio, lista de ventanas del workspace activo, selector de 4 workspaces, monitor CPU/RAM y reloj.
+  - Barra de tareas inferior con botón Inicio (menú categorizado `.desktop`, iconos PNG/SVG indexados, paginación y buscador interactivo), ventana de configuración, lista de ventanas del workspace activo, selector de 4 workspaces, monitor CPU/RAM/conectividad y reloj.
 - **Scripting (`rustrix`):** Carga automática de `scripts/wm.js` para reglas de ventanas, tema visual y hooks de eventos del WM.
 
 ---
@@ -25,8 +25,8 @@ Incluye decoraciones server-side (SSD) de estilo clásico, barra de tareas infer
 | Interfaz | Versión | Notas |
 | --- | :---: | --- |
 | `wl_compositor` | 4 | Superficies, doble buffer `pending -> committed`, frame callbacks, regiones |
-| `wl_shm` | 1 | Pools `SCM_RIGHTS`, formatos `ARGB8888` y `XRGB8888` |
-| `xdg_wm_base` | 2 | `xdg_surface`, `xdg_toplevel` (move, resize, min/max size, maximize, fullscreen, minimize), `xdg_popup`, `xdg_positioner` |
+| `wl_shm` | 1 | Pools `SCM_RIGHTS`, formatos `ARGB8888` y `XRGB8888` (con soporte de `stride` alineado) |
+| `xdg_wm_base` | 2 | `xdg_surface`, `xdg_toplevel` (move, resize, min/max size, maximize, fullscreen, minimize), `xdg_popup` (incl. submenús anidados y foco de puntero), `xdg_positioner` |
 | `wl_seat` | 5 | Puntero (`set_cursor`, scroll axis) y teclado (`xkbcommon` keymap / modifiers) |
 | `wl_output` | 4 | Geometría, modo actual, escala y soporte multi-monitor |
 | `wl_data_device_manager` | 3 | Portapapeles (`wl_data_source`, `wl_data_offer`, `wl_data_device`) |
@@ -119,14 +119,15 @@ El directorio [`packaging/`](packaging/) incluye los archivos `.desktop` (`rustw
 
 ```text
 src/
-├── main.rs            # Loop principal epoll/poll, entrada evdev y coordinación
+├── main.rs            # Loop principal poll, entrada evdev, popups y coordinación
 ├── compositor.rs      # Helpers de drag/resize, damage incremental y portapapeles
+├── config.rs          # Configuración persistente y presets de tema
 ├── wire.rs            # Serialización little-endian y SCM_RIGHTS sendmsg/recvmsg
 ├── script_bridge.rs   # Puente IPC/JSON con rustrix (scripts/wm.js)
 ├── protocol/          # Implementación de interfaces Wayland y xdg-shell
 ├── xwayland.rs        # Gestor XWayland bajo demanda y cliente WM X11 puro
-├── wm/                # Estado de ventanas apiladas, layout y hit-testing SSD
-├── panel/             # Barra de tareas, menú Inicio, reloj y monitor CPU/RAM
+├── wm/                # Estado de ventanas apiladas, layout, menú Inicio y hit-testing SSD
+├── panel/             # Barra de tareas, .desktop, iconos PNG/SVG, settings y monitores
 └── backend/           # DRM/KMS, evdev, GPU (GBM/EGL/GLES2) y dump PPM
 ```
 

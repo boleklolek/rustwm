@@ -1366,25 +1366,20 @@ impl GpuRenderer {
                 );
             }
 
-            // Popups activos asociados a esta ventana
+            // Popups activos asociados a esta ventana (incluyendo submenús anidados)
             if let Some(client) = clients.get(&win.client_id) {
-                let popups: Vec<_> = client
-                    .xdg
-                    .popups
-                    .values()
-                    .filter(|p| p.parent_xdg_surface_id == win.xdg_surface_id)
-                    .copied()
-                    .collect();
-                for popup in popups {
-                    if let Some(surf) = client.surfaces.surfaces.get(&popup.wl_surface_id)
+                for (_popup_id, wl_surface_id, rect) in
+                    client.xdg.collect_window_popups(win.xdg_surface_id)
+                {
+                    if let Some(surf) = client.surfaces.surfaces.get(&wl_surface_id)
                         && let Some(buf_id) = surf.attached_buffer
                         && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
                     {
-                        let px = s(client_x + popup.rect.0);
-                        let py = s(client_y + popup.rect.1);
+                        let px = s(client_x + rect.0);
+                        let py = s(client_y + rect.1);
                         let (lw, lh) = surf.logical_size(shm_buf.width, shm_buf.height);
-                        let pw = s(lw.min(popup.rect.2.max(1)));
-                        let ph = s(lh.min(popup.rect.3.max(1)));
+                        let pw = s(lw.min(rect.2.max(1)));
+                        let ph = s(lh.min(rect.3.max(1)));
                         let uv = surf.source_uv(shm_buf.width, shm_buf.height);
                         self.draw_rect_solid(px - 1, py - 1, pw + 2, ph + 2, 0xFF80_8080);
                         let tex = self.get_or_upload_shm_texture(
