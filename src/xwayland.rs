@@ -457,8 +457,28 @@ impl XWaylandManager {
         self.send_x11(&req);
     }
 
-    /// Cierra una ventana X11 enviando `DestroyWindow` (o `WM_DELETE_WINDOW`).
+    /// Cierra una ventana X11 enviando `WM_DELETE_WINDOW` (`SendEvent`) o `DestroyWindow`.
     pub fn close_window(&mut self, xwin: u32) {
+        if let (Some(wm_protocols), Some(wm_delete)) =
+            (self.atom_wm_protocols, self.atom_wm_delete_window)
+        {
+            let _ = self.alloc_seq();
+            let mut req = [0u8; 44];
+            req[0] = 25; // SendEvent
+            req[1] = 0; // propagate = false
+            req[2..4].copy_from_slice(&11u16.to_le_bytes()); // 44 / 4 = 11 words
+            req[4..8].copy_from_slice(&xwin.to_le_bytes()); // destination
+            req[8..12].copy_from_slice(&0u32.to_le_bytes()); // event_mask = NoEventMask
+            // Embedded 32-byte ClientMessage event at offset 12..44:
+            req[12] = X11_EVENT_CLIENT_MESSAGE;
+            req[13] = 32; // format = 32
+            req[16..20].copy_from_slice(&xwin.to_le_bytes());
+            req[20..24].copy_from_slice(&wm_protocols.to_le_bytes());
+            req[24..28].copy_from_slice(&wm_delete.to_le_bytes());
+            req[28..32].copy_from_slice(&0u32.to_le_bytes()); // CurrentTime
+            self.send_x11(&req);
+            return;
+        }
         let _ = self.alloc_seq();
         let mut req = [0u8; 8];
         req[0] = 4; // DestroyWindow

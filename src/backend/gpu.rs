@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr;
 
-use crate::backend::ppm::{DirtyRect, Framebuffer, ThemeConfig};
+use crate::backend::ppm::{DirtyRect, Framebuffer, ThemeConfig, draw_text_5x7};
 use crate::panel::render_taskbar;
 use crate::protocol::ClientState;
 use crate::wm::layout::{
@@ -1122,11 +1122,44 @@ impl GpuRenderer {
                         theme.titlebar_inactive
                     };
                     self.draw_rect_solid(tb_x, tb_y, p_cw, p_th, tb_color);
-                    let (min_x, max_x, close_x, btn_y) =
-                        titlebar_buttons_x(wx + BORDER_WIDTH, wy + BORDER_WIDTH, cw);
-                    let p_by = s(btn_y);
-                    for bx in [s(min_x), s(max_x), s(close_x)] {
-                        self.draw_rect_solid(bx, p_by, p_btn, p_btn, 0xFFC0_C0C0);
+                    if cw > 0 && cw <= ui_fb.width as i32 && TITLEBAR_HEIGHT <= ui_fb.height as i32
+                    {
+                        ui_fb.fill_rect(0, 0, cw, TITLEBAR_HEIGHT, tb_color);
+                        draw_text_5x7(ui_fb, 6, 7, &win.title, 0xFFFF_FFFF);
+                        let (lmin, lmax, lclose, lby) = titlebar_buttons_x(0, 0, cw);
+                        for (bx, sym) in [(lmin, "_"), (lmax, "O"), (lclose, "X")] {
+                            ui_fb.fill_rect(bx, lby, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
+                            ui_fb.draw_bevel_rect(bx, lby, WIN_BTN_SIZE, WIN_BTN_SIZE, true);
+                            draw_text_5x7(ui_fb, bx + 5, lby + 5, sym, 0xFF10_1010);
+                        }
+                        let mut tb_pixels = Vec::with_capacity((cw * TITLEBAR_HEIGHT) as usize);
+                        let fb_stride = ui_fb.width as usize;
+                        for row in 0..TITLEBAR_HEIGHT as usize {
+                            let start = row * fb_stride;
+                            tb_pixels.extend_from_slice(&ui_fb.pixels[start..start + cw as usize]);
+                        }
+                        unsafe {
+                            (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
+                            (self.fn_gl_tex_image_2d)(
+                                GL_TEXTURE_2D,
+                                0,
+                                GL_RGBA as i32,
+                                cw,
+                                TITLEBAR_HEIGHT,
+                                0,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                tb_pixels.as_ptr().cast::<c_void>(),
+                            );
+                        }
+                        self.draw_rect_tex(self.texture, tb_x, tb_y, p_cw, p_th);
+                    } else {
+                        let (min_x, max_x, close_x, btn_y) =
+                            titlebar_buttons_x(wx + BORDER_WIDTH, wy + BORDER_WIDTH, cw);
+                        let p_by = s(btn_y);
+                        for bx in [s(min_x), s(max_x), s(close_x)] {
+                            self.draw_rect_solid(bx, p_by, p_btn, p_btn, 0xFFC0_C0C0);
+                        }
                     }
 
                     (
