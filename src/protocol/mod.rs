@@ -46,7 +46,7 @@ use shm::{
 use surface::{
     SurfaceStore, WL_COMPOSITOR_CREATE_REGION_OPCODE, WL_COMPOSITOR_CREATE_SURFACE_OPCODE,
     WL_SURFACE_ATTACH_OPCODE, WL_SURFACE_COMMIT_OPCODE, WL_SURFACE_DESTROY_OPCODE,
-    WL_SURFACE_FRAME_OPCODE,
+    WL_SURFACE_FRAME_OPCODE, WL_SURFACE_SET_BUFFER_SCALE_OPCODE,
 };
 use xdg::{
     XDG_POPUP_DESTROY_OPCODE, XDG_POSITIONER_DESTROY_OPCODE,
@@ -232,7 +232,7 @@ impl ClientState {
 
         match kind {
             ObjectKind::Display => self.handle_display(stream, msg),
-            ObjectKind::Registry => self.handle_registry(stream, msg),
+            ObjectKind::Registry => self.handle_registry(stream, msg, wm),
             ObjectKind::Compositor => self.handle_compositor(msg),
             ObjectKind::Subcompositor => self.handle_subcompositor(msg),
             ObjectKind::Subsurface => {
@@ -434,7 +434,12 @@ impl ClientState {
         Ok(())
     }
 
-    fn handle_registry(&mut self, stream: &UnixStream, msg: &WaylandMessage) -> io::Result<()> {
+    fn handle_registry(
+        &mut self,
+        stream: &UnixStream,
+        msg: &WaylandMessage,
+        wm: &WindowManager,
+    ) -> io::Result<()> {
         if msg.opcode != WL_REGISTRY_BIND_OPCODE || msg.payload.len() < 12 {
             return Ok(());
         }
@@ -485,7 +490,17 @@ impl ClientState {
                 send_seat_info(stream, new_id, "seat0", version)?;
             }
             ObjectKind::Output => {
-                send_output_info(stream, new_id, 1024, 768, 60_000, "HEADLESS-1", version)?;
+                let scale_int = wm.scale_factor_120.div_ceil(120).max(1) as i32;
+                send_output_info(
+                    stream,
+                    new_id,
+                    wm.phys_w,
+                    wm.phys_h,
+                    60_000,
+                    "HEADLESS-1",
+                    scale_int,
+                    version,
+                )?;
             }
             ObjectKind::LinuxDmabuf => {
                 send_dmabuf_formats(stream, new_id, version)?;
@@ -598,6 +613,10 @@ impl ClientState {
             WL_SURFACE_FRAME_OPCODE if msg.payload.len() >= 4 => {
                 let callback_id = read_u32(&msg.payload, 0)?;
                 self.surfaces.add_frame_callback(msg.object_id, callback_id);
+            }
+            WL_SURFACE_SET_BUFFER_SCALE_OPCODE if msg.payload.len() >= 4 => {
+                let scale = read_i32(&msg.payload, 0)?;
+                self.surfaces.set_buffer_scale(msg.object_id, scale);
             }
             WL_SURFACE_COMMIT_OPCODE => {
                 let (buffer_id, released_buffer, callbacks) = self.surfaces.commit(msg.object_id);
@@ -1812,6 +1831,51 @@ mod tests {
         let ev = WaylandMessage::parse(&buf[..n]).unwrap();
         assert_eq!((ev.object_id, ev.opcode), (63, 0));
         assert_eq!(u32::from_ne_bytes(ev.payload[0..4].try_into().unwrap()), 120);
+
+        // wp_viewport::set_source (opcode 1, wl_fixed 24.8) + wl_surface::set_buffer_scale (opcode 8)
+        let mut src_p = Vec::new();
+        for v in [10i32 * 256, 20 * 256, 100 * 256, 50 * 256] {
+            src_p.extend_from_slice(&v.to_ne_bytes());
+        }
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(62, 1, &src_p)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(20, 8, &2i32.to_ne_bytes()))
+                    .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        let surf = state.surfaces.surfaces.get(&20).unwrap();
+        assert_eq!(surf.buffer_scale, 2);
+        assert_eq!(surf.logical_size(1600, 1200), (800, 600));
+        let uv = surf.source_uv(400, 200);
+        assert!((uv.0 - 0.05).abs() < 1e-4 && (uv.2 - 0.55).abs() < 1e-4);
+
+        // Escala fraccionaria 1.5x -> preferred_scale = 180
+        wm.set_scale_factor(1.5);
+        wm.set_screen_size(1920, 1080);
+        assert_eq!((wm.screen_w, wm.screen_h), (1280, 720));
+        let mut fs_p2 = Vec::new();
+        fs_p2.extend_from_slice(&64u32.to_ne_bytes());
+        fs_p2.extend_from_slice(&20u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(61, 1, &fs_p2)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        let (n2, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev2 = WaylandMessage::parse(&buf[..n2]).unwrap();
+        assert_eq!((ev2.object_id, ev2.opcode), (64, 0));
+        assert_eq!(u32::from_ne_bytes(ev2.payload[0..4].try_into().unwrap()), 180);
     }
 
     #[test]

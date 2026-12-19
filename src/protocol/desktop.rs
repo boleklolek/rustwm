@@ -36,6 +36,15 @@ impl ClientState {
                     self.viewport_surfaces.remove(&msg.object_id);
                     self.objects.remove(&msg.object_id);
                 }
+                1 if msg.payload.len() >= 16 => {
+                    let x = read_i32(&msg.payload, 0)? as f32 / 256.0;
+                    let y = read_i32(&msg.payload, 4)? as f32 / 256.0;
+                    let w = read_i32(&msg.payload, 8)? as f32 / 256.0;
+                    let h = read_i32(&msg.payload, 12)? as f32 / 256.0;
+                    if let Some(&surface_id) = self.viewport_surfaces.get(&msg.object_id) {
+                        self.surfaces.set_viewport_source(surface_id, x, y, w, h);
+                    }
+                }
                 2 if msg.payload.len() >= 8 => {
                     let w = read_i32(&msg.payload, 0)?;
                     let h = read_i32(&msg.payload, 4)?;
@@ -52,7 +61,11 @@ impl ClientState {
                 1 if msg.payload.len() >= 8 => {
                     let new_id = read_u32(&msg.payload, 0)?;
                     self.objects.insert(new_id, ObjectKind::FractionalScale);
-                    let ev = WaylandMessage::serialize(new_id, 0, &120u32.to_ne_bytes());
+                    let ev = WaylandMessage::serialize(
+                        new_id,
+                        0,
+                        &wm.scale_factor_120.max(120).to_ne_bytes(),
+                    );
                     send_msg(stream, &ev, &[])?;
                 }
                 _ => {}

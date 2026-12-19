@@ -199,6 +199,16 @@ fn main() -> io::Result<()> {
             }
         });
 
+    let cli_scale = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--scale=").and_then(|v| v.parse::<f32>().ok()))
+        .or_else(|| {
+            args.windows(2)
+                .find(|w| w[0] == "--scale")
+                .and_then(|w| w[1].parse::<f32>().ok())
+        })
+        .or_else(|| env::var("RUSTWM_SCALE").ok().and_then(|v| v.parse::<f32>().ok()));
+
     let explicit_socket = args
         .windows(2)
         .find(|w| w[0] == "--socket")
@@ -289,6 +299,9 @@ fn main() -> io::Result<()> {
     println!("Prueba con: WAYLAND_DISPLAY={} wayland-info", socket_name);
 
     let mut wm = WindowManager::default();
+    if let Some(scale) = cli_scale {
+        wm.set_scale_factor(scale);
+    }
     wm.set_screen_size(fb_w as i32, fb_h as i32);
     let mut script_runtime: Box<dyn ScriptRuntime> = if let Some(ref script) = explicit_script {
         let mut rt = RustrixRuntime::load(&rustrix_lib_path)?;

@@ -25,6 +25,7 @@ pub fn send_output_info(
     height: i32,
     refresh_mhz: i32,
     name: &str,
+    scale: i32,
     version: u32,
 ) -> io::Result<()> {
     let mut geom = Vec::new();
@@ -57,7 +58,11 @@ pub fn send_output_info(
     if version >= 2 {
         send_msg(
             stream,
-            &WaylandMessage::serialize(output_id, WL_OUTPUT_SCALE_EVENT, &1i32.to_ne_bytes()),
+            &WaylandMessage::serialize(
+                output_id,
+                WL_OUTPUT_SCALE_EVENT,
+                &scale.max(1).to_ne_bytes(),
+            ),
             &[],
         )?;
     }

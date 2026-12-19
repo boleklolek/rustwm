@@ -217,6 +217,7 @@ pub struct GpuRenderer {
     pos_loc: i32,
     tex_uniform: i32,
     tex_rect_uniform: i32,
+    tex_uv_uniform: i32,
     solid_pos_loc: i32,
     solid_rect_uniform: i32,
     solid_color_uniform: i32,
@@ -505,7 +506,7 @@ impl GpuRenderer {
             }
 
             let vs_src = CString::new(
-                "attribute vec2 a_pos;\nuniform vec4 u_rect;\nvarying vec2 v_uv;\nvoid main() {\n  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);\n  vec2 p = a_pos * u_rect.zw + u_rect.xy;\n  gl_Position = vec4(p, 0.0, 1.0);\n}\n",
+                "attribute vec2 a_pos;\nuniform vec4 u_rect;\nuniform vec4 u_uv;\nvarying vec2 v_uv;\nvoid main() {\n  v_uv = u_uv.xy + vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5) * u_uv.zw;\n  vec2 p = a_pos * u_rect.zw + u_rect.xy;\n  gl_Position = vec4(p, 0.0, 1.0);\n}\n",
             )
             .unwrap();
             let fs_src = CString::new(
@@ -590,6 +591,7 @@ impl GpuRenderer {
             let pos_loc = fn_gl_get_attrib_location(program, c"a_pos".as_ptr());
             let tex_uniform = fn_gl_get_uniform_location(program, c"u_tex".as_ptr());
             let tex_rect_uniform = fn_gl_get_uniform_location(program, c"u_rect".as_ptr());
+            let tex_uv_uniform = fn_gl_get_uniform_location(program, c"u_uv".as_ptr());
             let solid_pos_loc = fn_gl_get_attrib_location(solid_program, c"a_pos".as_ptr());
             let solid_rect_uniform = fn_gl_get_uniform_location(solid_program, c"u_rect".as_ptr());
             let solid_color_uniform = fn_gl_get_uniform_location(solid_program, c"u_color".as_ptr());
@@ -647,6 +649,7 @@ impl GpuRenderer {
                 pos_loc,
                 tex_uniform,
                 tex_rect_uniform,
+                tex_uv_uniform,
                 solid_pos_loc,
                 solid_rect_uniform,
                 solid_color_uniform,
@@ -689,6 +692,9 @@ impl GpuRenderer {
             }
             if self.tex_rect_uniform >= 0 {
                 (self.fn_gl_uniform_4f)(self.tex_rect_uniform, 0.0, 0.0, 1.0, 1.0);
+            }
+            if self.tex_uv_uniform >= 0 {
+                (self.fn_gl_uniform_4f)(self.tex_uv_uniform, 0.0, 0.0, 1.0, 1.0);
             }
             if self.pos_loc >= 0 {
                 let loc = self.pos_loc as u32;
@@ -777,6 +783,18 @@ impl GpuRenderer {
     }
 
     fn draw_rect_tex(&self, tex_id: u32, x: i32, y: i32, w: i32, h: i32) {
+        self.draw_rect_tex_uv(tex_id, x, y, w, h, (0.0, 0.0, 1.0, 1.0));
+    }
+
+    fn draw_rect_tex_uv(
+        &self,
+        tex_id: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        uv: (f32, f32, f32, f32),
+    ) {
         const QUAD: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
         let (cx, cy, hw, hh) = self.rect_to_ndc(x, y, w, h);
         unsafe {
@@ -788,6 +806,15 @@ impl GpuRenderer {
             }
             if self.tex_rect_uniform >= 0 {
                 (self.fn_gl_uniform_4f)(self.tex_rect_uniform, cx, cy, hw, hh);
+            }
+            if self.tex_uv_uniform >= 0 {
+                (self.fn_gl_uniform_4f)(
+                    self.tex_uv_uniform,
+                    uv.0,
+                    uv.1,
+                    uv.2 - uv.0,
+                    uv.3 - uv.1,
+                );
             }
             if self.pos_loc >= 0 {
                 let loc = self.pos_loc as u32;
@@ -1007,42 +1034,78 @@ impl GpuRenderer {
                 continue;
             }
             let focused = wm.focused_window == Some(win.id);
-            let (client_x, client_y, cw, ch) = if win.state == WindowState::Fullscreen {
-                (0, 0, self.width as i32, self.height as i32)
-            } else {
-                let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-                    maximized_window_rect(self.width as i32, self.height as i32)
+            let s = |v: i32| wm.scale_to_phys(v);
+            let (client_x, client_y, cw, ch, phys_cx, phys_cy, phys_cw, phys_ch) =
+                if win.state == WindowState::Fullscreen {
+                    (
+                        0,
+                        0,
+                        wm.screen_w,
+                        wm.screen_h,
+                        0,
+                        0,
+                        self.width as i32,
+                        self.height as i32,
+                    )
                 } else {
-                    (win.x, win.y, win.width as i32, win.height as i32)
-                };
-                let fw = cw + BORDER_WIDTH * 2;
-                let fh = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
+                    let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
+                        maximized_window_rect(wm.screen_w, wm.screen_h)
+                    } else {
+                        (win.x, win.y, win.width as i32, win.height as i32)
+                    };
+                    let p_wx = s(wx);
+                    let p_wy = s(wy);
+                    let p_cw = s(cw);
+                    let p_ch = s(ch);
+                    let p_bw = s(BORDER_WIDTH);
+                    let p_th = s(TITLEBAR_HEIGHT);
+                    let p_btn = s(WIN_BTN_SIZE);
+                    let fw = p_cw + p_bw * 2;
+                    let fh = p_ch + p_th + p_bw * 2;
 
-                // Marco SSD + barra de título + botones
-                self.draw_rect_solid(wx, wy, fw, fh, 0xFFC0_C0C0);
-                let tb_x = wx + BORDER_WIDTH;
-                let tb_y = wy + BORDER_WIDTH;
-                let tb_color = if focused {
-                    theme.titlebar_active
-                } else {
-                    theme.titlebar_inactive
-                };
-                self.draw_rect_solid(tb_x, tb_y, cw, TITLEBAR_HEIGHT, tb_color);
-                let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
-                for bx in [min_x, max_x, close_x] {
-                    self.draw_rect_solid(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
-                }
+                    // Marco SSD + barra de título + botones
+                    self.draw_rect_solid(p_wx, p_wy, fw, fh, 0xFFC0_C0C0);
+                    let tb_x = p_wx + p_bw;
+                    let tb_y = p_wy + p_bw;
+                    let tb_color = if focused {
+                        theme.titlebar_active
+                    } else {
+                        theme.titlebar_inactive
+                    };
+                    self.draw_rect_solid(tb_x, tb_y, p_cw, p_th, tb_color);
+                    let (min_x, max_x, close_x, btn_y) =
+                        titlebar_buttons_x(wx + BORDER_WIDTH, wy + BORDER_WIDTH, cw);
+                    let p_by = s(btn_y);
+                    for bx in [s(min_x), s(max_x), s(close_x)] {
+                        self.draw_rect_solid(bx, p_by, p_btn, p_btn, 0xFFC0_C0C0);
+                    }
 
-                (wx + BORDER_WIDTH, wy + BORDER_WIDTH + TITLEBAR_HEIGHT, cw, ch)
-            };
-            self.draw_rect_solid(client_x, client_y, cw, ch, 0xFF1E_1E1E);
+                    (
+                        wx + BORDER_WIDTH,
+                        wy + BORDER_WIDTH + TITLEBAR_HEIGHT,
+                        cw,
+                        ch,
+                        p_wx + p_bw,
+                        p_wy + p_bw + p_th,
+                        p_cw,
+                        p_ch,
+                    )
+                };
+            self.draw_rect_solid(phys_cx, phys_cy, phys_cw, phys_ch, 0xFF1E_1E1E);
 
             if let Some(buf_id) = win.buffer_id
                 && let Some(client) = clients.get(&win.client_id)
             {
+                let surf = client.surfaces.surfaces.get(&win.surface_id);
                 if let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id) {
-                    let tw = shm_buf.width.min(cw.max(0) as u32);
-                    let th = shm_buf.height.min(ch.max(0) as u32);
+                    let (lw, lh) = surf
+                        .map(|sf| sf.logical_size(shm_buf.width, shm_buf.height))
+                        .unwrap_or((shm_buf.width as i32, shm_buf.height as i32));
+                    let uv = surf
+                        .map(|sf| sf.source_uv(shm_buf.width, shm_buf.height))
+                        .unwrap_or((0.0, 0.0, 1.0, 1.0));
+                    let tw = s(lw.min(cw.max(1)));
+                    let th = s(lh.min(ch.max(1)));
                     let tex = self.get_or_upload_shm_texture(
                         win.client_id,
                         buf_id,
@@ -1051,7 +1114,7 @@ impl GpuRenderer {
                         shm_buf.generation,
                         pixels,
                     );
-                    self.draw_rect_tex(tex, client_x, client_y, tw as i32, th as i32);
+                    self.draw_rect_tex_uv(tex, phys_cx, phys_cy, tw, th, uv);
                 } else if let Some(dmabuf) = client.dmabuf_buffers.get(&buf_id)
                     && let Some(tex) = self.import_dmabuf_texture(
                         win.client_id,
@@ -1064,9 +1127,17 @@ impl GpuRenderer {
                         dmabuf.stride,
                     )
                 {
-                    let tw = dmabuf.width.min(cw.max(0));
-                    let th = dmabuf.height.min(ch.max(0));
-                    self.draw_rect_tex(tex, client_x, client_y, tw, th);
+                    let bw = dmabuf.width.max(1) as u32;
+                    let bh = dmabuf.height.max(1) as u32;
+                    let (lw, lh) = surf
+                        .map(|sf| sf.logical_size(bw, bh))
+                        .unwrap_or((dmabuf.width, dmabuf.height));
+                    let uv = surf
+                        .map(|sf| sf.source_uv(bw, bh))
+                        .unwrap_or((0.0, 0.0, 1.0, 1.0));
+                    let tw = s(lw.min(cw.max(1)));
+                    let th = s(lh.min(ch.max(1)));
+                    self.draw_rect_tex_uv(tex, phys_cx, phys_cy, tw, th, uv);
                 }
             }
 
@@ -1084,17 +1155,13 @@ impl GpuRenderer {
                         && let Some(buf_id) = surf.attached_buffer
                         && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
                     {
-                        let px = client_x + popup.rect.0;
-                        let py = client_y + popup.rect.1;
-                        let pw = shm_buf.width.min(popup.rect.2.max(1) as u32);
-                        let ph = shm_buf.height.min(popup.rect.3.max(1) as u32);
-                        self.draw_rect_solid(
-                            px - 1,
-                            py - 1,
-                            pw as i32 + 2,
-                            ph as i32 + 2,
-                            0xFF80_8080,
-                        );
+                        let px = s(client_x + popup.rect.0);
+                        let py = s(client_y + popup.rect.1);
+                        let (lw, lh) = surf.logical_size(shm_buf.width, shm_buf.height);
+                        let pw = s(lw.min(popup.rect.2.max(1)));
+                        let ph = s(lh.min(popup.rect.3.max(1)));
+                        let uv = surf.source_uv(shm_buf.width, shm_buf.height);
+                        self.draw_rect_solid(px - 1, py - 1, pw + 2, ph + 2, 0xFF80_8080);
                         let tex = self.get_or_upload_shm_texture(
                             win.client_id,
                             buf_id,
@@ -1103,7 +1170,7 @@ impl GpuRenderer {
                             shm_buf.generation,
                             pixels,
                         );
-                        self.draw_rect_tex(tex, px, py, pw as i32, ph as i32);
+                        self.draw_rect_tex_uv(tex, px, py, pw, ph, uv);
                     }
                 }
             }

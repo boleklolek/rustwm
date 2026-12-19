@@ -136,6 +136,72 @@ impl Framebuffer {
     }
 
     /// Copia un buffer `ARGB8888`/`XRGB8888` del cliente al framebuffer (con clipping previo por fila).
+    /// Blit con reescalado y recorte UV (`wp_viewporter` + HiDPI `buffer_scale`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_shm_scaled(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        src_w: u32,
+        src_h: u32,
+        stride: u32,
+        bytes: &[u8],
+        uv: (f32, f32, f32, f32),
+    ) {
+        if dst_w <= 0 || dst_h <= 0 || src_w == 0 || src_h == 0 {
+            return;
+        }
+        let (u0, v0, u1, v1) = uv;
+        if (u1 - u0 - 1.0).abs() < 1e-5
+            && (v1 - v0 - 1.0).abs() < 1e-5
+            && dst_w as u32 == src_w
+            && dst_h as u32 == src_h
+        {
+            self.blit_shm_bytes(dst_x, dst_y, src_w, src_h, stride, bytes);
+            return;
+        }
+
+        let fb_w = self.width as i32;
+        let fb_h = self.height as i32;
+        let x0 = dst_x.max(0);
+        let y0 = dst_y.max(0);
+        let x1 = (dst_x + dst_w).min(fb_w);
+        let y1 = (dst_y + dst_h).min(fb_h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let src_stride = stride as usize;
+        let fb_stride = self.width as usize;
+        let dw_f = dst_w as f32;
+        let dh_f = dst_h as f32;
+        let sw_f = src_w as f32;
+        let sh_f = src_h as f32;
+
+        for py in y0..y1 {
+            let ty = (py - dst_y) as f32 / dh_f;
+            let v = v0 + (v1 - v0) * ty;
+            let sy = ((v * sh_f) as u32).min(src_h - 1) as usize;
+            let row_off = sy * src_stride;
+            let dst_row = (py as usize) * fb_stride;
+            for px in x0..x1 {
+                let tx = (px - dst_x) as f32 / dw_f;
+                let u = u0 + (u1 - u0) * tx;
+                let sx = ((u * sw_f) as u32).min(src_w - 1) as usize;
+                let off = row_off + sx * 4;
+                if off + 4 <= bytes.len() {
+                    let b = bytes[off];
+                    let g = bytes[off + 1];
+                    let r = bytes[off + 2];
+                    let a = bytes[off + 3];
+                    self.pixels[dst_row + px as usize] = u32::from_le_bytes([b, g, r, a]);
+                }
+            }
+        }
+    }
+
     pub fn blit_shm_bytes(
         &mut self,
         dst_x: i32,
@@ -316,59 +382,99 @@ pub fn render_frame(
         }
 
         let focused = wm.focused_window == Some(win.id);
-        let (client_x, client_y, cw, ch) = if win.state == WindowState::Fullscreen {
-            (0, 0, fb.width as i32, fb.height as i32)
-        } else {
-            let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-                maximized_window_rect(fb.width as i32, fb.height as i32)
+        let s = |v: i32| wm.scale_to_phys(v);
+        let (client_x, client_y, cw, ch, phys_cx, phys_cy, phys_cw, phys_ch) =
+            if win.state == WindowState::Fullscreen {
+                (
+                    0,
+                    0,
+                    wm.screen_w,
+                    wm.screen_h,
+                    0,
+                    0,
+                    fb.width as i32,
+                    fb.height as i32,
+                )
             } else {
-                (win.x, win.y, win.width as i32, win.height as i32)
+                let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
+                    maximized_window_rect(wm.screen_w, wm.screen_h)
+                } else {
+                    (win.x, win.y, win.width as i32, win.height as i32)
+                };
+
+                let p_wx = s(wx);
+                let p_wy = s(wy);
+                let p_cw = s(cw);
+                let p_ch = s(ch);
+                let p_bw = s(BORDER_WIDTH);
+                let p_th = s(TITLEBAR_HEIGHT);
+                let p_btn = s(WIN_BTN_SIZE);
+
+                let frame_w = p_cw + p_bw * 2;
+                let frame_h = p_ch + p_th + p_bw * 2;
+
+                // Marco exterior
+                fb.fill_rect(p_wx, p_wy, frame_w, frame_h, 0xFFC0_C0C0);
+                fb.draw_bevel_rect(p_wx, p_wy, frame_w, frame_h, true);
+
+                // Barra de título
+                let tb_x = p_wx + p_bw;
+                let tb_y = p_wy + p_bw;
+                let tb_color = if focused {
+                    theme.titlebar_active
+                } else {
+                    theme.titlebar_inactive
+                };
+                fb.fill_rect(tb_x, tb_y, p_cw, p_th, tb_color);
+                draw_text_5x7(fb, tb_x + s(6), tb_y + s(7), &win.title, 0xFFFF_FFFF);
+
+                // Botones de ventana: minimizar, maximizar, cerrar (derecha)
+                let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(wx + BORDER_WIDTH, wy + BORDER_WIDTH, cw);
+                for (bx, sym) in [(s(min_x), "_"), (s(max_x), "O"), (s(close_x), "X")] {
+                    let p_by = s(btn_y);
+                    fb.fill_rect(bx, p_by, p_btn, p_btn, 0xFFC0_C0C0);
+                    fb.draw_bevel_rect(bx, p_by, p_btn, p_btn, true);
+                    draw_text_5x7(fb, bx + s(5), p_by + s(5), sym, 0xFF10_1010);
+                }
+
+                (
+                    wx + BORDER_WIDTH,
+                    wy + BORDER_WIDTH + TITLEBAR_HEIGHT,
+                    cw,
+                    ch,
+                    p_wx + p_bw,
+                    p_wy + p_bw + p_th,
+                    p_cw,
+                    p_ch,
+                )
             };
-
-            let frame_w = cw + BORDER_WIDTH * 2;
-            let frame_h = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
-
-            // Marco exterior
-            fb.fill_rect(wx, wy, frame_w, frame_h, 0xFFC0_C0C0);
-            fb.draw_bevel_rect(wx, wy, frame_w, frame_h, true);
-
-            // Barra de título
-            let tb_x = wx + BORDER_WIDTH;
-            let tb_y = wy + BORDER_WIDTH;
-            let tb_color = if focused {
-                theme.titlebar_active
-            } else {
-                theme.titlebar_inactive
-            };
-            fb.fill_rect(tb_x, tb_y, cw, TITLEBAR_HEIGHT, tb_color);
-            draw_text_5x7(fb, tb_x + 6, tb_y + 7, &win.title, 0xFFFF_FFFF);
-
-            // Botones de ventana: minimizar, maximizar, cerrar (derecha)
-            let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
-
-            for (bx, sym) in [(min_x, "_"), (max_x, "O"), (close_x, "X")] {
-                fb.fill_rect(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
-                fb.draw_bevel_rect(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, true);
-                draw_text_5x7(fb, bx + 5, btn_y + 5, sym, 0xFF10_1010);
-            }
-
-            (wx + BORDER_WIDTH, wy + BORDER_WIDTH + TITLEBAR_HEIGHT, cw, ch)
-        };
 
         // Área cliente
-        fb.fill_rect(client_x, client_y, cw, ch, 0xFF1E_1E1E);
+        fb.fill_rect(phys_cx, phys_cy, phys_cw, phys_ch, 0xFF1E_1E1E);
 
         if let Some(buf_id) = win.buffer_id
             && let Some(client) = clients.get(&win.client_id)
             && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
         {
-            fb.blit_shm_bytes(
-                client_x,
-                client_y,
-                shm_buf.width.min(cw.max(0) as u32),
-                shm_buf.height.min(ch.max(0) as u32),
+            let surf = client.surfaces.surfaces.get(&win.surface_id);
+            let (lw, lh) = surf
+                .map(|sf| sf.logical_size(shm_buf.width, shm_buf.height))
+                .unwrap_or((shm_buf.width as i32, shm_buf.height as i32));
+            let uv = surf
+                .map(|sf| sf.source_uv(shm_buf.width, shm_buf.height))
+                .unwrap_or((0.0, 0.0, 1.0, 1.0));
+            let dst_w = s(lw.min(cw.max(1)));
+            let dst_h = s(lh.min(ch.max(1)));
+            fb.blit_shm_scaled(
+                phys_cx,
+                phys_cy,
+                dst_w,
+                dst_h,
+                shm_buf.width,
+                shm_buf.height,
                 shm_buf.stride,
                 pixels,
+                uv,
             );
         }
 
@@ -382,12 +488,24 @@ pub fn render_frame(
                     && let Some(buf_id) = surf.attached_buffer
                     && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
                 {
-                    let px = client_x + popup.rect.0;
-                    let py = client_y + popup.rect.1;
-                    let pw = shm_buf.width.min(popup.rect.2.max(1) as u32);
-                    let ph = shm_buf.height.min(popup.rect.3.max(1) as u32);
-                    fb.draw_bevel_rect(px - 1, py - 1, pw as i32 + 2, ph as i32 + 2, true);
-                    fb.blit_shm_bytes(px, py, pw, ph, shm_buf.stride, pixels);
+                    let px = s(client_x + popup.rect.0);
+                    let py = s(client_y + popup.rect.1);
+                    let (lw, lh) = surf.logical_size(shm_buf.width, shm_buf.height);
+                    let pw = s(lw.min(popup.rect.2.max(1)));
+                    let ph = s(lh.min(popup.rect.3.max(1)));
+                    let uv = surf.source_uv(shm_buf.width, shm_buf.height);
+                    fb.draw_bevel_rect(px - 1, py - 1, pw + 2, ph + 2, true);
+                    fb.blit_shm_scaled(
+                        px,
+                        py,
+                        pw,
+                        ph,
+                        shm_buf.width,
+                        shm_buf.height,
+                        shm_buf.stride,
+                        pixels,
+                        uv,
+                    );
                 }
             }
         }

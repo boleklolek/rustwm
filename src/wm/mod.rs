@@ -114,6 +114,9 @@ pub struct WindowManager {
     pub lock_surface: Option<(u64, u32)>,
     pub screen_w: i32,
     pub screen_h: i32,
+    pub phys_w: i32,
+    pub phys_h: i32,
+    pub scale_factor_120: u32,
     next_window_id: u32,
 }
 
@@ -134,6 +137,9 @@ impl Default for WindowManager {
             lock_surface: None,
             screen_w: 1024,
             screen_h: 768,
+            phys_w: 1024,
+            phys_h: 768,
+            scale_factor_120: 120,
             next_window_id: 1,
         }
     }
@@ -141,8 +147,25 @@ impl Default for WindowManager {
 
 impl WindowManager {
     pub fn set_screen_size(&mut self, width: i32, height: i32) {
-        self.screen_w = width.max(320);
-        self.screen_h = height.max(240);
+        self.phys_w = width.max(320);
+        self.phys_h = height.max(240);
+        self.recompute_logical_size();
+    }
+
+    pub fn set_scale_factor(&mut self, scale: f32) {
+        let clamped = scale.clamp(1.0, 4.0);
+        self.scale_factor_120 = (clamped * 120.0).round().max(120.0) as u32;
+        self.recompute_logical_size();
+    }
+
+    fn recompute_logical_size(&mut self) {
+        let s = self.scale_factor_120.max(120) as i32;
+        self.screen_w = ((self.phys_w * 120 + s / 2) / s).max(320);
+        self.screen_h = ((self.phys_h * 120 + s / 2) / s).max(240);
+    }
+
+    pub fn scale_to_phys(&self, logical: i32) -> i32 {
+        (logical * self.scale_factor_120.max(120) as i32 + 60) / 120
     }
     pub fn drain_events(&mut self) -> Vec<WmEvent> {
         std::mem::take(&mut self.pending_events)
