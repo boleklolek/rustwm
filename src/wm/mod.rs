@@ -327,6 +327,15 @@ impl WindowManager {
         id
     }
 
+    pub fn set_x11_title(&mut self, xwin: u32, title: String) -> bool {
+        if let Some(win) = self.windows.iter_mut().find(|w| w.x11_window == Some(xwin)) {
+            win.title = title;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn remove_x11_window(&mut self, xwin: u32) -> bool {
         let before = self.windows.len();
         self.windows.retain(|w| w.x11_window != Some(xwin));

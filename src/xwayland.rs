@@ -24,10 +24,13 @@ const X11_EVENT_DESTROY_NOTIFY: u8 = 17;
 const X11_EVENT_UNMAP_NOTIFY: u8 = 18;
 const X11_EVENT_MAP_REQUEST: u8 = 20;
 const X11_EVENT_CONFIGURE_REQUEST: u8 = 23;
+const X11_EVENT_PROPERTY_NOTIFY: u8 = 28;
 const X11_EVENT_CLIENT_MESSAGE: u8 = 33;
 
 const SUBSTRUCTURE_REDIRECT_MASK: u32 = 0x0010_0000;
 const SUBSTRUCTURE_NOTIFY_MASK: u32 = 0x0008_0000;
+const PROPERTY_CHANGE_MASK: u32 = 0x0040_0000;
+const XA_WM_NAME: u32 = 39;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -55,6 +58,10 @@ pub enum XWaylandEvent {
     UnmapWindow {
         xwin: u32,
     },
+    TitleChanged {
+        xwin: u32,
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,9 +82,11 @@ pub struct XWaylandManager {
     root_window: u32,
     next_seq: u16,
     pending_atoms: Vec<(u16, &'static str)>,
+    pending_props: HashMap<u16, u32>,
     atom_wl_surface_id: Option<u32>,
     atom_wm_protocols: Option<u32>,
     atom_wm_delete_window: Option<u32>,
+    atom_net_wm_name: Option<u32>,
     pub windows: HashMap<u32, X11WindowInfo>,
 }
 
@@ -113,9 +122,11 @@ impl XWaylandManager {
                 root_window: 0,
                 next_seq: 1,
                 pending_atoms: Vec::new(),
+                pending_props: HashMap::new(),
                 atom_wl_surface_id: None,
                 atom_wm_protocols: None,
                 atom_wm_delete_window: None,
+                atom_net_wm_name: None,
                 windows: HashMap::new(),
             });
         }
@@ -249,9 +260,26 @@ impl XWaylandManager {
                     if self.rx_buf.len() < 32 {
                         break;
                     }
-                    let pkt: [u8; 32] = self.rx_buf[..32].try_into().unwrap();
-                    self.rx_buf.drain(..32);
-                    self.handle_x11_packet(&pkt, out);
+                    if self.rx_buf[0] == 1 {
+                        let extra_words = u32::from_le_bytes([
+                            self.rx_buf[4],
+                            self.rx_buf[5],
+                            self.rx_buf[6],
+                            self.rx_buf[7],
+                        ]) as usize;
+                        let total = 32 + extra_words * 4;
+                        if self.rx_buf.len() < total {
+                            break;
+                        }
+                        let pkt: [u8; 32] = self.rx_buf[..32].try_into().unwrap();
+                        let extra: Vec<u8> = self.rx_buf[32..total].to_vec();
+                        self.rx_buf.drain(..total);
+                        self.handle_x11_reply(&pkt, &extra, out);
+                    } else {
+                        let pkt: [u8; 32] = self.rx_buf[..32].try_into().unwrap();
+                        self.rx_buf.drain(..32);
+                        self.handle_x11_packet(&pkt, out);
+                    }
                 }
             }
         }
@@ -274,26 +302,41 @@ impl XWaylandManager {
             self.send_intern_atom("WL_SURFACE_ID");
             self.send_intern_atom("WM_PROTOCOLS");
             self.send_intern_atom("WM_DELETE_WINDOW");
+            self.send_intern_atom("_NET_WM_NAME");
+        }
+    }
+
+    fn handle_x11_reply(&mut self, pkt: &[u8; 32], extra: &[u8], out: &mut Vec<XWaylandEvent>) {
+        let seq = u16::from_le_bytes([pkt[2], pkt[3]]);
+        if let Some(pos) = self.pending_atoms.iter().position(|(s, _)| *s == seq) {
+            let atom = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            let (_, name) = self.pending_atoms.remove(pos);
+            match name {
+                "WL_SURFACE_ID" => self.atom_wl_surface_id = Some(atom),
+                "WM_PROTOCOLS" => self.atom_wm_protocols = Some(atom),
+                "WM_DELETE_WINDOW" => self.atom_wm_delete_window = Some(atom),
+                "_NET_WM_NAME" => self.atom_net_wm_name = Some(atom),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(xwin) = self.pending_props.remove(&seq) {
+            let format = pkt[1];
+            let val_len = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]) as usize;
+            if format == 8 && val_len > 0 && val_len <= extra.len() {
+                let title = String::from_utf8_lossy(&extra[..val_len]).trim().to_string();
+                if !title.is_empty() {
+                    if let Some(win) = self.windows.get_mut(&xwin) {
+                        win.title = title.clone();
+                    }
+                    out.push(XWaylandEvent::TitleChanged { xwin, title });
+                }
+            }
         }
     }
 
     fn handle_x11_packet(&mut self, pkt: &[u8; 32], out: &mut Vec<XWaylandEvent>) {
         let code = pkt[0] & 0x7F;
-        if pkt[0] == 1 {
-            // Reply (InternAtom)
-            let seq = u16::from_le_bytes([pkt[2], pkt[3]]);
-            let atom = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
-            if let Some(pos) = self.pending_atoms.iter().position(|(s, _)| *s == seq) {
-                let (_, name) = self.pending_atoms.remove(pos);
-                match name {
-                    "WL_SURFACE_ID" => self.atom_wl_surface_id = Some(atom),
-                    "WM_PROTOCOLS" => self.atom_wm_protocols = Some(atom),
-                    "WM_DELETE_WINDOW" => self.atom_wm_delete_window = Some(atom),
-                    _ => {}
-                }
-            }
-            return;
-        }
 
         match code {
             X11_EVENT_CREATE_NOTIFY => {
@@ -326,7 +369,20 @@ impl XWaylandManager {
             }
             X11_EVENT_MAP_REQUEST => {
                 let xwin = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                self.send_select_window_props(xwin);
                 self.send_map_window(xwin);
+                let title_atom = self.atom_net_wm_name.unwrap_or(XA_WM_NAME);
+                self.send_get_property(xwin, title_atom);
+                if title_atom != XA_WM_NAME {
+                    self.send_get_property(xwin, XA_WM_NAME);
+                }
+            }
+            X11_EVENT_PROPERTY_NOTIFY => {
+                let xwin = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                let atom = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                if atom == XA_WM_NAME || self.atom_net_wm_name == Some(atom) {
+                    self.send_get_property(xwin, atom);
+                }
             }
             X11_EVENT_CONFIGURE_REQUEST => {
                 let xwin = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
@@ -422,6 +478,32 @@ impl XWaylandManager {
         self.send_x11(&req);
     }
 
+    fn send_select_window_props(&mut self, xwin: u32) {
+        let _ = self.alloc_seq();
+        let mut req = [0u8; 16];
+        req[0] = 2; // ChangeWindowAttributes
+        req[2..4].copy_from_slice(&4u16.to_le_bytes());
+        req[4..8].copy_from_slice(&xwin.to_le_bytes());
+        req[8..12].copy_from_slice(&0x0800u32.to_le_bytes()); // CWEventMask
+        req[12..16].copy_from_slice(&PROPERTY_CHANGE_MASK.to_le_bytes());
+        self.send_x11(&req);
+    }
+
+    fn send_get_property(&mut self, xwin: u32, atom: u32) {
+        let seq = self.alloc_seq();
+        self.pending_props.insert(seq, xwin);
+        let mut req = [0u8; 24];
+        req[0] = 20; // GetProperty
+        req[1] = 0; // delete = false
+        req[2..4].copy_from_slice(&6u16.to_le_bytes());
+        req[4..8].copy_from_slice(&xwin.to_le_bytes());
+        req[8..12].copy_from_slice(&atom.to_le_bytes());
+        req[12..16].copy_from_slice(&0u32.to_le_bytes()); // AnyPropertyType
+        req[16..20].copy_from_slice(&0u32.to_le_bytes()); // long_offset = 0
+        req[20..24].copy_from_slice(&64u32.to_le_bytes()); // long_length = 256 bytes
+        self.send_x11(&req);
+    }
+
     fn send_configure_window(
         &mut self,
         xwin: u32,
@@ -507,9 +589,11 @@ mod tests {
             root_window: 0,
             next_seq: 1,
             pending_atoms: Vec::new(),
+            pending_props: HashMap::new(),
             atom_wl_surface_id: None,
             atom_wm_protocols: None,
             atom_wm_delete_window: None,
+            atom_net_wm_name: None,
             windows: HashMap::new(),
         };
 
@@ -523,7 +607,7 @@ mod tests {
         let evs = mgr.poll_wm_events();
         assert!(evs.is_empty());
         assert_eq!(mgr.root_window, 0x100);
-        assert_eq!(mgr.pending_atoms.len(), 3);
+        assert_eq!(mgr.pending_atoms.len(), 4);
 
         // Simular InternAtom reply para WL_SURFACE_ID (seq=2 -> atom=500)
         let wl_seq = mgr.pending_atoms[0].0;

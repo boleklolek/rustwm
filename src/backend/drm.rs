@@ -544,6 +544,10 @@ impl DrmOutput {
         self.file.as_raw_fd()
     }
 
+    pub fn has_hw_cursor(&self) -> bool {
+        self.hw_cursor
+    }
+
     pub fn has_pending_damage(&self) -> bool {
         self.pending_damage.is_some()
     }

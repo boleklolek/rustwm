@@ -968,10 +968,11 @@ impl GpuRenderer {
         clock_text: &str,
         ui_fb: &mut Framebuffer,
     ) -> Option<(u32, u32)> {
-        self.render_scene_damaged(wm, clients, theme, clock_text, ui_fb, None)
+        self.render_scene_damaged(wm, clients, theme, clock_text, ui_fb, None, None)
     }
 
     /// Composición acelerada por GPU con `glScissor` para damage tracking incremental.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_scene_damaged(
         &mut self,
         wm: &WindowManager,
@@ -980,6 +981,7 @@ impl GpuRenderer {
         clock_text: &str,
         ui_fb: &mut Framebuffer,
         damage: Option<DirtyRect>,
+        cursor: Option<(i32, i32)>,
     ) -> Option<(u32, u32)> {
         let effective_damage = match (damage, self.prev_damage) {
             (Some(d), Some(p)) => Some(d.union(p)),
@@ -1319,6 +1321,37 @@ impl GpuRenderer {
                     }
                     self.draw_rect_tex(self.texture, MENU_X, menu_y, MENU_W, MENU_H);
                 }
+            }
+        }
+
+        if let Some((cx, cy)) = cursor {
+            let s = |v: i32| wm.scale_to_phys(v);
+            let mut drew_client_cursor = false;
+            if let Some(win) = wm.focused_window_ref()
+                && let Some(c) = clients.get(&win.client_id)
+                && let Some((surf_id, hx, hy)) = c.cursor_surface
+                && let Some(surf) = c.surfaces.surfaces.get(&surf_id)
+                && let Some(buf_id) = surf.attached_buffer
+                && let Some((shm_buf, pixels)) = c.shm.buffer_pixels(buf_id)
+            {
+                let (lw, lh) = surf.logical_size(shm_buf.width, shm_buf.height);
+                let uv = surf.source_uv(shm_buf.width, shm_buf.height);
+                let tex = self.get_or_upload_shm_texture(
+                    c.client_id,
+                    buf_id,
+                    shm_buf.width,
+                    shm_buf.height,
+                    shm_buf.generation,
+                    pixels,
+                );
+                self.draw_rect_tex_uv(tex, s(cx - hx), s(cy - hy), s(lw), s(lh), uv);
+                drew_client_cursor = true;
+            }
+            if !drew_client_cursor {
+                let px = s(cx);
+                let py = s(cy);
+                self.draw_rect_solid(px, py, s(10), s(10), 0xFF10_1010);
+                self.draw_rect_solid(px + 1, py + 1, s(8), s(8), 0xFFFF_FFFF);
             }
         }
 

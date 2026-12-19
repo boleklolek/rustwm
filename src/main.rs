@@ -685,6 +685,11 @@ fn main() -> io::Result<()> {
                             add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                         }
                     }
+                    XWaylandEvent::TitleChanged { xwin, title } => {
+                        if wm.set_x11_title(xwin, title) {
+                            add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                        }
+                    }
                 }
             }
         }
@@ -1261,6 +1266,11 @@ fn main() -> io::Result<()> {
                 let theme = script_runtime.theme();
 
                 if let Some(ref mut gpu) = gpu_renderer {
+                    let sw_cursor = if drm_output.as_ref().is_some_and(|d| !d.has_hw_cursor()) {
+                        Some((cursor_x, cursor_y))
+                    } else {
+                        None
+                    };
                     let locked_bo = gpu.render_scene_damaged(
                         &wm,
                         &clients,
@@ -1268,6 +1278,7 @@ fn main() -> io::Result<()> {
                         &last_clock,
                         &mut fb,
                         Some(damage),
+                        sw_cursor,
                     );
                     if let Some(drm) = drm_output.as_mut() {
                         let async_flip = wm
