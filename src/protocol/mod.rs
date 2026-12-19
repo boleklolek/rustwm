@@ -5,6 +5,7 @@
 //! `xdg_wm_base`, `xdg_surface` y `xdg_toplevel`.
 
 pub mod data_device;
+pub mod desktop;
 pub mod dmabuf;
 pub mod output;
 pub mod seat;
@@ -114,6 +115,11 @@ pub enum ObjectKind {
     IdleNotification,
     IdleInhibitManager,
     IdleInhibitor,
+    CursorShapeManager,
+    CursorShapeDevice,
+    SessionLockManager,
+    SessionLock,
+    SessionLockSurface,
 }
 
 /// Estado por cliente conectado al compositor.
@@ -135,6 +141,7 @@ pub struct ClientState {
     pub keyboard_ids: Vec<u32>,
     pub seat_versions: HashMap<u32, u32>,
     pub cursor_surface: Option<(u32, i32, i32)>,
+    pub cursor_shape: Option<u32>,
     pub data_device_ids: Vec<u32>,
     pub data_sources: HashMap<u32, Vec<String>>,
     pub data_offers: HashMap<u32, (u64, u32)>,
@@ -170,6 +177,7 @@ impl ClientState {
             keyboard_ids: Vec::new(),
             seat_versions: HashMap::new(),
             cursor_surface: None,
+            cursor_shape: None,
             data_device_ids: Vec::new(),
             data_sources: HashMap::new(),
             data_offers: HashMap::new(),
@@ -315,102 +323,20 @@ impl ClientState {
                 }
                 Ok(())
             }
-            ObjectKind::Viewporter => {
-                match msg.opcode {
-                    0 => {
-                        self.objects.remove(&msg.object_id);
-                    }
-                    1 if msg.payload.len() >= 8 => {
-                        let new_id = read_u32(&msg.payload, 0)?;
-                        let surface_id = read_u32(&msg.payload, 4)?;
-                        self.objects.insert(new_id, ObjectKind::Viewport);
-                        self.viewport_surfaces.insert(new_id, surface_id);
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-            ObjectKind::Viewport => {
-                match msg.opcode {
-                    0 => {
-                        self.viewport_surfaces.remove(&msg.object_id);
-                        self.objects.remove(&msg.object_id);
-                    }
-                    2 if msg.payload.len() >= 8 => {
-                        let w = read_i32(&msg.payload, 0)?;
-                        let h = read_i32(&msg.payload, 4)?;
-                        if let Some(&surface_id) = self.viewport_surfaces.get(&msg.object_id) {
-                            self.surfaces.set_viewport_destination(surface_id, w, h);
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-            ObjectKind::FractionalScaleManager => {
-                match msg.opcode {
-                    0 => {
-                        self.objects.remove(&msg.object_id);
-                    }
-                    1 if msg.payload.len() >= 8 => {
-                        let new_id = read_u32(&msg.payload, 0)?;
-                        self.objects.insert(new_id, ObjectKind::FractionalScale);
-                        // preferred_scale(scale=120 => 1.0x)
-                        let ev = WaylandMessage::serialize(new_id, 0, &120u32.to_ne_bytes());
-                        send_msg(stream, &ev, &[])?;
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-            ObjectKind::FractionalScale => {
-                if msg.opcode == 0 {
-                    self.objects.remove(&msg.object_id);
-                }
-                Ok(())
-            }
-            ObjectKind::IdleNotifier => {
-                match msg.opcode {
-                    0 => {
-                        self.objects.remove(&msg.object_id);
-                    }
-                    1 if msg.payload.len() >= 12 => {
-                        let new_id = read_u32(&msg.payload, 0)?;
-                        let timeout_ms = read_u32(&msg.payload, 4)?;
-                        self.objects.insert(new_id, ObjectKind::IdleNotification);
-                        self.idle_notifications.insert(new_id, (timeout_ms, false));
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-            ObjectKind::IdleNotification => {
-                if msg.opcode == 0 {
-                    self.idle_notifications.remove(&msg.object_id);
-                    self.objects.remove(&msg.object_id);
-                }
-                Ok(())
-            }
-            ObjectKind::IdleInhibitManager => {
-                match msg.opcode {
-                    0 => {
-                        self.objects.remove(&msg.object_id);
-                    }
-                    1 if msg.payload.len() >= 8 => {
-                        let new_id = read_u32(&msg.payload, 0)?;
-                        self.objects.insert(new_id, ObjectKind::IdleInhibitor);
-                        self.idle_inhibitors.insert(new_id);
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-            ObjectKind::IdleInhibitor => {
-                if msg.opcode == 0 {
-                    self.idle_inhibitors.remove(&msg.object_id);
-                    self.objects.remove(&msg.object_id);
-                }
-                Ok(())
+            ObjectKind::Viewporter
+            | ObjectKind::Viewport
+            | ObjectKind::FractionalScaleManager
+            | ObjectKind::FractionalScale
+            | ObjectKind::IdleNotifier
+            | ObjectKind::IdleNotification
+            | ObjectKind::IdleInhibitManager
+            | ObjectKind::IdleInhibitor
+            | ObjectKind::CursorShapeManager
+            | ObjectKind::CursorShapeDevice
+            | ObjectKind::SessionLockManager
+            | ObjectKind::SessionLock
+            | ObjectKind::SessionLockSurface => {
+                self.handle_desktop_extension(stream, msg, kind, wm)
             }
         }
     }
@@ -457,6 +383,20 @@ impl ClientState {
                     "zwp_idle_inhibit_manager_v1",
                     1,
                 )?;
+                announce_global(
+                    stream,
+                    new_registry_id,
+                    14,
+                    "wp_cursor_shape_manager_v1",
+                    1,
+                )?;
+                announce_global(
+                    stream,
+                    new_registry_id,
+                    15,
+                    "ext_session_lock_manager_v1",
+                    1,
+                )?;
             }
             _ => {}
         }
@@ -494,6 +434,8 @@ impl ClientState {
             "wp_fractional_scale_manager_v1" => ObjectKind::FractionalScaleManager,
             "ext_idle_notifier_v1" => ObjectKind::IdleNotifier,
             "zwp_idle_inhibit_manager_v1" => ObjectKind::IdleInhibitManager,
+            "wp_cursor_shape_manager_v1" => ObjectKind::CursorShapeManager,
+            "ext_session_lock_manager_v1" => ObjectKind::SessionLockManager,
             _ => return Ok(()),
         };
 
@@ -620,6 +562,9 @@ impl ClientState {
             }
             WL_SURFACE_COMMIT_OPCODE => {
                 let (buffer_id, released_buffer, callbacks) = self.surfaces.commit(msg.object_id);
+                if let Some(bid) = buffer_id {
+                    self.shm.mark_committed(bid);
+                }
                 let dims = buffer_id.and_then(|bid| {
                     self.shm
                         .buffers
@@ -1862,5 +1807,86 @@ mod tests {
         let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
         let ev = WaylandMessage::parse(&buf[..n]).unwrap();
         assert_eq!((ev.object_id, ev.opcode), (72, 1));
+    }
+
+    #[test]
+    fn cursor_shape_and_session_lock_lifecycle() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        wm.set_screen_size(1280, 720);
+        state.objects.insert(80, ObjectKind::CursorShapeManager);
+        state.objects.insert(81, ObjectKind::SessionLockManager);
+        state.objects.insert(20, ObjectKind::Surface);
+        state.surfaces.create_surface(20);
+
+        // wp_cursor_shape_manager_v1::get_pointer -> set_shape
+        let mut gp = Vec::new();
+        gp.extend_from_slice(&82u32.to_ne_bytes());
+        gp.extend_from_slice(&10u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(80, 1, &gp)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        let mut ss = Vec::new();
+        ss.extend_from_slice(&1u32.to_ne_bytes());
+        ss.extend_from_slice(&9u32.to_ne_bytes()); // pointer/text shape
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(82, 1, &ss)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(state.cursor_shape, Some(9));
+
+        // ext_session_lock_manager_v1::lock -> emits locked (0)
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(81, 1, &83u32.to_ne_bytes()))
+                    .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert!(wm.session_locked);
+        assert_eq!(wm.hit_test(100, 100, 1280, 720), None);
+        let mut buf = [0u8; 128];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!((ev.object_id, ev.opcode), (83, 0));
+
+        // get_lock_surface -> emits configure(serial, 1280, 720)
+        let mut gls = Vec::new();
+        gls.extend_from_slice(&84u32.to_ne_bytes());
+        gls.extend_from_slice(&20u32.to_ne_bytes());
+        gls.extend_from_slice(&5u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(83, 1, &gls)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(wm.lock_surface, Some((1, 20)));
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let cfg = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!((cfg.object_id, cfg.opcode), (84, 0));
+        assert_eq!(u32::from_ne_bytes(cfg.payload[4..8].try_into().unwrap()), 1280);
+        assert_eq!(u32::from_ne_bytes(cfg.payload[8..12].try_into().unwrap()), 720);
+
+        // unlock_and_destroy -> desbloquea sesión
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(83, 2, &[])).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert!(!wm.session_locked);
+        assert_eq!(wm.lock_surface, None);
     }
 }

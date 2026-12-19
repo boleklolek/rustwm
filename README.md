@@ -36,6 +36,8 @@ Incluye decoraciones server-side (SSD) de estilo clásico, barra de tareas infer
 | `wp_fractional_scale_manager_v1` | 1 | Escala fraccional preferida (`preferred_scale`) |
 | `ext_idle_notifier_v1` | 1 | Notificaciones `idled` / `resumed` basadas en actividad `evdev` |
 | `zwp_idle_inhibit_manager_v1` | 1 | Inhibición de inactividad por superficie |
+| `wp_cursor_shape_manager_v1` | 1 | Formas de cursor estándar (`wp_cursor_shape_device_v1::set_shape`) |
+| `ext_session_lock_manager_v1` | 1 | Bloqueo de sesión y superficie de lock (`ext_session_lock_v1`) |
 
 ---
 

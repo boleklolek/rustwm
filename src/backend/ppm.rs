@@ -288,6 +288,25 @@ pub fn render_frame(
     theme: &ThemeConfig,
 ) {
     // Fondo de escritorio clásico
+    if wm.session_locked {
+        fb.fill_rect(0, 0, fb.width as i32, fb.height as i32, 0xFF10_141A);
+        if let Some((cid, sid)) = wm.lock_surface
+            && let Some(client) = clients.get(&cid)
+            && let Some(surf) = client.surfaces.surfaces.get(&sid)
+            && let Some(buf_id) = surf.attached_buffer
+            && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
+        {
+            fb.blit_shm_bytes(
+                0,
+                0,
+                shm_buf.width.min(fb.width),
+                shm_buf.height.min(fb.height),
+                shm_buf.stride,
+                pixels,
+            );
+        }
+        return;
+    }
     fb.fill_rect(0, 0, fb.width as i32, fb.height as i32, theme.desktop_bg);
 
     // Ventanas en orden bottom-to-top (solo workspace activo)

@@ -180,6 +180,7 @@ pub struct GpuRenderer {
     solid_program: u32,
     texture: u32,
     window_textures: HashMap<(u64, u32), u32>,
+    shm_generations: HashMap<(u64, u32), (u64, u32, u32)>,
     fbo: u32,
     fbo_tex: u32,
     width: u32,
@@ -609,6 +610,7 @@ impl GpuRenderer {
                 solid_program,
                 texture,
                 window_textures: HashMap::new(),
+                shm_generations: HashMap::new(),
                 fbo,
                 fbo_tex,
                 width,
@@ -868,9 +870,29 @@ impl GpuRenderer {
         buffer_id: u32,
         w: u32,
         h: u32,
+        generation: u64,
         pixels: &[u8],
     ) -> u32 {
-        if let Some(&tex) = self.window_textures.get(&(client_id, buffer_id)) {
+        let key = (client_id, buffer_id);
+        if let Some(&tex) = self.window_textures.get(&key) {
+            if self.shm_generations.get(&key).copied() == Some((generation, w, h)) {
+                return tex;
+            }
+            unsafe {
+                (self.fn_gl_bind_texture)(GL_TEXTURE_2D, tex);
+                (self.fn_gl_tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    pixels.as_ptr().cast::<c_void>(),
+                );
+            }
+            self.shm_generations.insert(key, (generation, w, h));
             return tex;
         }
         let mut tex: c_uint = 0;
@@ -893,7 +915,8 @@ impl GpuRenderer {
                 pixels.as_ptr().cast::<c_void>(),
             );
         }
-        self.window_textures.insert((client_id, buffer_id), tex);
+        self.window_textures.insert(key, tex);
+        self.shm_generations.insert(key, (generation, w, h));
         tex
     }
 
@@ -920,6 +943,7 @@ impl GpuRenderer {
 
         // Libera en VRAM las texturas de buffers destruidos o clientes desconectados
         let fn_del_tex = self.fn_gl_delete_textures;
+        let shm_gens = &mut self.shm_generations;
         self.window_textures.retain(|&(cid, bid), &mut tex| {
             let alive = clients.get(&cid).is_some_and(|c| {
                 c.shm.buffers.contains_key(&bid) || c.dmabuf_buffers.contains_key(&bid)
@@ -927,9 +951,56 @@ impl GpuRenderer {
             if !alive {
                 // SAFETY: `tex` es una textura GL válida creada en este contexto.
                 unsafe { fn_del_tex(1, &tex) };
+                shm_gens.remove(&(cid, bid));
             }
             alive
         });
+
+        if wm.session_locked {
+            self.draw_rect_solid(0, 0, self.width as i32, self.height as i32, 0xFF10_141A);
+            if let Some((cid, sid)) = wm.lock_surface
+                && let Some(client) = clients.get(&cid)
+                && let Some(surf) = client.surfaces.surfaces.get(&sid)
+                && let Some(buf_id) = surf.attached_buffer
+                && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
+            {
+                let tex = self.get_or_upload_shm_texture(
+                    cid,
+                    buf_id,
+                    shm_buf.width,
+                    shm_buf.height,
+                    shm_buf.generation,
+                    pixels,
+                );
+                self.draw_rect_tex(
+                    tex,
+                    0,
+                    0,
+                    shm_buf.width.min(self.width) as i32,
+                    shm_buf.height.min(self.height) as i32,
+                );
+            }
+            if self.egl_surface.is_null() {
+                return None;
+            }
+            unsafe {
+                (self.fn_egl_swap_buffers)(self.egl_display, self.egl_surface);
+                if !self.prev_bo.is_null() {
+                    (self.fn_gbm_surface_release_buffer)(self.gbm_surface, self.prev_bo);
+                    self.prev_bo = ptr::null_mut();
+                }
+                self.prev_bo = self.curr_bo;
+            let bo = (self.fn_gbm_surface_lock_front_buffer)(self.gbm_surface);
+            if bo.is_null() {
+                self.curr_bo = ptr::null_mut();
+                return None;
+            }
+            self.curr_bo = bo;
+            let handle = (self.fn_gbm_bo_get_handle)(bo) as u32;
+            let stride = (self.fn_gbm_bo_get_stride)(bo);
+            return Some((handle, stride));
+        }
+        }
 
         for win in &wm.windows {
             if win.workspace != wm.active_workspace || win.state == WindowState::Minimized {
@@ -972,8 +1043,14 @@ impl GpuRenderer {
                 if let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id) {
                     let tw = shm_buf.width.min(cw.max(0) as u32);
                     let th = shm_buf.height.min(ch.max(0) as u32);
-                    let tex =
-                        self.get_or_upload_shm_texture(win.client_id, buf_id, shm_buf.width, shm_buf.height, pixels);
+                    let tex = self.get_or_upload_shm_texture(
+                        win.client_id,
+                        buf_id,
+                        shm_buf.width,
+                        shm_buf.height,
+                        shm_buf.generation,
+                        pixels,
+                    );
                     self.draw_rect_tex(tex, client_x, client_y, tw as i32, th as i32);
                 } else if let Some(dmabuf) = client.dmabuf_buffers.get(&buf_id)
                     && let Some(tex) = self.import_dmabuf_texture(

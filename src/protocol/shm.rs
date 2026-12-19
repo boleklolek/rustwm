@@ -135,6 +135,7 @@ pub struct ShmBuffer {
     pub height: u32,
     pub stride: u32,
     pub format: u32,
+    pub generation: u64,
 }
 
 impl ShmBuffer {
@@ -220,9 +221,16 @@ impl ShmState {
                 height: height as u32,
                 stride: stride as u32,
                 format,
+                generation: 1,
             },
         );
         Ok(())
+    }
+
+    pub fn mark_committed(&mut self, buffer_id: u32) {
+        if let Some(buf) = self.buffers.get_mut(&buffer_id) {
+            buf.generation = buf.generation.wrapping_add(1);
+        }
     }
 
     pub fn resize_pool(&mut self, pool_id: u32, new_size: i32) -> io::Result<()> {

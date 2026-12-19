@@ -109,6 +109,8 @@ pub struct WindowManager {
     pub pending_configures: Vec<(u64, u32, u32, i32, i32, bool, bool)>,
     pub pending_interactive_drag: Option<(u32, Option<u8>)>,
     pub exit_requested: bool,
+    pub session_locked: bool,
+    pub lock_surface: Option<(u64, u32)>,
     pub screen_w: i32,
     pub screen_h: i32,
     next_window_id: u32,
@@ -126,6 +128,8 @@ impl Default for WindowManager {
             pending_configures: Vec::new(),
             pending_interactive_drag: None,
             exit_requested: false,
+            session_locked: false,
+            lock_surface: None,
             screen_w: 1024,
             screen_h: 768,
             next_window_id: 1,
@@ -325,6 +329,9 @@ impl WindowManager {
 
     /// Elimina todas las ventanas pertenecientes a un cliente desconectado.
     pub fn remove_client(&mut self, client_id: u64) -> bool {
+        if self.lock_surface.is_some_and(|(cid, _)| cid == client_id) {
+            self.lock_surface = None;
+        }
         let mut removed = Vec::new();
         self.windows.retain(|w| {
             if w.client_id == client_id {
@@ -589,6 +596,9 @@ impl WindowManager {
 
     /// Determina qué elemento de ventana o barra inferior está bajo `(x, y)`.
     pub fn hit_test(&self, x: i32, y: i32, screen_w: i32, screen_h: i32) -> Option<HitTarget> {
+        if self.session_locked {
+            return None;
+        }
         if self.menu_open {
             let menu_y = screen_h - TASKBAR_HEIGHT - MENU_H;
             if x >= MENU_X && x < MENU_X + MENU_W && y >= menu_y && y < screen_h - TASKBAR_HEIGHT

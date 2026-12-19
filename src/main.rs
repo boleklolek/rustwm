@@ -793,45 +793,45 @@ fn main() -> io::Result<()> {
                                 29 | 97 => ctrl_down = pressed,  // KEY_LEFTCTRL | KEY_RIGHTCTRL
                                 56 | 100 => alt_down = pressed,  // KEY_LEFTALT | KEY_RIGHTALT
                                 58 if pressed => caps_lock = !caps_lock, // KEY_CAPSLOCK
-                                14 if pressed && ctrl_down && alt_down => {
+                                14 if pressed && ctrl_down && alt_down && !wm.session_locked => {
                                     // Ctrl+Alt+Backspace cierra la sesión limpiamente
                                     RUNNING.store(false, Ordering::SeqCst);
                                 }
-                                15 if pressed && alt_down => {
+                                15 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+Tab cicla foco entre ventanas del workspace activo
                                     wm.cycle_focus();
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
-                                28 if pressed && alt_down => {
+                                28 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+Enter abre terminal
                                     spawn_wayland_app("terminal", &socket_name);
                                 }
-                                57 if pressed && alt_down => {
+                                57 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+Space abre/cierra el menú Inicio
                                     wm.menu_open = !wm.menu_open;
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
-                                105 if pressed && alt_down => {
+                                105 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+Left ajusta la ventana a la mitad izquierda
                                     wm.snap_focused_window(SnapSide::Left);
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
-                                106 if pressed && alt_down => {
+                                106 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+Right ajusta la ventana a la mitad derecha
                                     wm.snap_focused_window(SnapSide::Right);
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
-                                103 if pressed && alt_down => {
+                                103 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+Up alterna maximizado
                                     wm.toggle_maximize_focused();
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
-                                87 if pressed && alt_down => {
+                                87 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+F11 alterna pantalla completa
                                     wm.toggle_fullscreen_focused();
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
-                                2..=5 if pressed && alt_down => {
+                                2..=5 if pressed && alt_down && !wm.session_locked => {
                                     let ws = (keycode - 2) as usize;
                                     if shift_down
                                         && let Some(fid) = wm.focused_window
@@ -854,13 +854,19 @@ fn main() -> io::Result<()> {
                             let mods_changed =
                                 mods_depressed != prev_mods || mods_locked != prev_locked;
 
-                            if pressed {
+                            if pressed && !wm.session_locked {
                                 wm.pending_events.push(WmEvent::KeyPressed { keycode });
                             }
-                            if let Some(fid) = wm.focused_window
-                                && let Some(win) = wm.windows.iter().find(|w| w.id == fid)
+                            let kbd_target_cid = if wm.session_locked {
+                                wm.lock_surface.map(|(cid, _)| cid)
+                            } else {
+                                wm.focused_window
+                                    .and_then(|fid| wm.windows.iter().find(|w| w.id == fid))
+                                    .map(|w| w.client_id)
+                            };
+                            if let Some(target_cid) = kbd_target_cid
                                 && let (Some(stream), Some(client)) =
-                                    (streams.get(&win.client_id), clients.get(&win.client_id))
+                                    (streams.get(&target_cid), clients.get(&target_cid))
                             {
                                 input_serial += 1;
                                 let serial = input_serial;

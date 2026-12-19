@@ -2,7 +2,8 @@
 //!
 //! Muestra botón de inicio, lista de ventanas activas/minimizadas y reloj.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::backend::ppm::{Framebuffer, draw_text_5x7};
 use crate::wm::WindowManager;
@@ -12,11 +13,35 @@ use crate::wm::layout::{
     WS_BTN_GAP, WS_BTN_W, taskbar_items_start_x, workspace_switcher_x,
 };
 
-static LAST_CPU_SAMPLE: Mutex<(u64, u64, u8)> = Mutex::new((0, 0, 0));
+struct SysStatsCache {
+    last_read: Instant,
+    prev_total: u64,
+    prev_idle: u64,
+    cpu_pct: u8,
+    ram_pct: u8,
+}
 
-/// Lee el porcentaje aproximado de uso de CPU (`/proc/stat`) y RAM (`/proc/meminfo`).
+static SYS_STATS_CACHE: OnceLock<Mutex<SysStatsCache>> = OnceLock::new();
+
+/// Lee el porcentaje de uso de CPU (`/proc/stat`) y RAM (`/proc/meminfo`), cacheado cada 1 s.
 pub fn sample_cpu_ram_percent() -> (u8, u8) {
-    let cpu_pct = if let Ok(stat) = std::fs::read_to_string("/proc/stat")
+    let cache_mutex = SYS_STATS_CACHE.get_or_init(|| {
+        Mutex::new(SysStatsCache {
+            last_read: Instant::now() - Duration::from_secs(2),
+            prev_total: 0,
+            prev_idle: 0,
+            cpu_pct: 0,
+            ram_pct: 0,
+        })
+    });
+    let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if now.duration_since(cache.last_read) < Duration::from_secs(1) {
+        return (cache.cpu_pct, cache.ram_pct);
+    }
+    cache.last_read = now;
+
+    if let Ok(stat) = std::fs::read_to_string("/proc/stat")
         && let Some(line) = stat.lines().next()
     {
         let vals: Vec<u64> = line
@@ -27,24 +52,17 @@ pub fn sample_cpu_ram_percent() -> (u8, u8) {
         if vals.len() >= 4 {
             let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
             let total: u64 = vals.iter().sum();
-            let mut guard = LAST_CPU_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
-            let dt = total.saturating_sub(guard.0);
-            let di = idle.saturating_sub(guard.1);
-            let pct = if dt > 0 {
-                ((dt.saturating_sub(di) * 100) / dt).min(100) as u8
-            } else {
-                guard.2
-            };
-            *guard = (total, idle, pct);
-            pct
-        } else {
-            0
+            let dt = total.saturating_sub(cache.prev_total);
+            let di = idle.saturating_sub(cache.prev_idle);
+            if dt > 0 {
+                cache.cpu_pct = ((dt.saturating_sub(di) * 100) / dt).min(100) as u8;
+            }
+            cache.prev_total = total;
+            cache.prev_idle = idle;
         }
-    } else {
-        0
-    };
+    }
 
-    let ram_pct = if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
+    if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
         let mut total_kb = 0u64;
         let mut avail_kb = 0u64;
         for line in mem.lines() {
@@ -66,15 +84,11 @@ pub fn sample_cpu_ram_percent() -> (u8, u8) {
             }
         }
         if total_kb > 0 {
-            (((total_kb.saturating_sub(avail_kb)) * 100) / total_kb).min(100) as u8
-        } else {
-            0
+            cache.ram_pct = (((total_kb.saturating_sub(avail_kb)) * 100) / total_kb).min(100) as u8;
         }
-    } else {
-        0
-    };
+    }
 
-    (cpu_pct, ram_pct)
+    (cache.cpu_pct, cache.ram_pct)
 }
 
 #[repr(C)]
