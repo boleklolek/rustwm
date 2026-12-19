@@ -15,8 +15,8 @@ use crate::backend::ppm::{DirtyRect, Framebuffer, ThemeConfig, draw_text_5x7};
 use crate::panel::render_taskbar;
 use crate::protocol::ClientState;
 use crate::wm::layout::{
-    BORDER_WIDTH, MENU_H, MENU_W, MENU_X, TASKBAR_HEIGHT, TITLEBAR_HEIGHT, WIN_BTN_SIZE,
-    maximized_window_rect, titlebar_buttons_x,
+    BORDER_WIDTH, TASKBAR_HEIGHT, TITLEBAR_HEIGHT, WIN_BTN_SIZE, maximized_window_rect,
+    titlebar_buttons_x,
 };
 use crate::wm::{WindowManager, WindowState};
 
@@ -1293,33 +1293,33 @@ impl GpuRenderer {
                 );
             }
             if wm.menu_open {
-                let menu_y = (ui_fb.height as i32 - TASKBAR_HEIGHT - MENU_H).max(0);
-                let mut menu_pixels = Vec::with_capacity((MENU_W * MENU_H) as usize);
+                let (mx, menu_y, mw, mh) = wm.menu_rect(ui_fb.height as i32);
+                let mut menu_pixels = Vec::with_capacity((mw * mh).max(0) as usize);
                 let stride = ui_fb.width as usize;
-                for row in 0..MENU_H {
+                for row in 0..mh {
                     let y = (menu_y + row) as usize;
-                    let start = y * stride + MENU_X as usize;
-                    let end = start + MENU_W as usize;
+                    let start = y * stride + mx as usize;
+                    let end = start + mw as usize;
                     if let Some(slice) = ui_fb.pixels.get(start..end) {
                         menu_pixels.extend_from_slice(slice);
                     }
                 }
-                if menu_pixels.len() == (MENU_W * MENU_H) as usize {
+                if menu_pixels.len() == (mw * mh) as usize {
                     unsafe {
                         (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
                         (self.fn_gl_tex_image_2d)(
                             GL_TEXTURE_2D,
                             0,
                             GL_RGBA as i32,
-                            MENU_W,
-                            MENU_H,
+                            mw,
+                            mh,
                             0,
                             GL_RGBA,
                             GL_UNSIGNED_BYTE,
                             menu_pixels.as_ptr().cast::<c_void>(),
                         );
                     }
-                    self.draw_rect_tex(self.texture, MENU_X, menu_y, MENU_W, MENU_H);
+                    self.draw_rect_tex(self.texture, mx, menu_y, mw, mh);
                 }
             }
         }

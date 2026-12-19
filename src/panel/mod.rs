@@ -2,16 +2,18 @@
 //!
 //! Muestra botón de inicio, lista de ventanas activas/minimizadas y reloj.
 
+pub mod desktop_entries;
+
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::ppm::{Framebuffer, draw_text_5x7};
-use crate::wm::WindowManager;
 use crate::wm::layout::{
-    CLOCK_MIN_W, MENU_H, MENU_W, MENU_X, START_BTN_W, START_BTN_X, SYS_MON_W, TASKBAR_BTN_H,
-    TASKBAR_BTN_Y_OFF, TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W, WORKSPACE_COUNT,
-    WS_BTN_GAP, WS_BTN_W, taskbar_items_start_x, workspace_switcher_x,
+    CLOCK_MIN_W, START_BTN_W, START_BTN_X, SYS_MON_W, TASKBAR_BTN_H, TASKBAR_BTN_Y_OFF,
+    TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W, WORKSPACE_COUNT, WS_BTN_GAP, WS_BTN_W,
+    taskbar_items_start_x, workspace_switcher_x,
 };
+use crate::wm::{MENU_ITEM_H, WindowManager};
 
 struct SysStatsCache {
     last_read: Instant,
@@ -196,15 +198,13 @@ pub fn render_taskbar(fb: &mut Framebuffer, wm: &WindowManager, clock_text: &str
     draw_text_5x7(fb, START_BTN_X + 10, y + 11, "Menu", 0xFF10_1010);
 
     if wm.menu_open {
-        let menu_y = y - MENU_H;
-        fb.fill_rect(MENU_X, menu_y, MENU_W, MENU_H, 0xFFC8_C8C8);
-        fb.draw_bevel_rect(MENU_X, menu_y, MENU_W, MENU_H, true);
-        for (idx, label) in ["Terminal", "Navegador", "Minimizar", "Cerrar"]
-            .iter()
-            .enumerate()
-        {
-            let iy = menu_y + 8 + (idx as i32) * 22;
-            draw_text_5x7(fb, MENU_X + 12, iy, label, 0xFF10_1010);
+        let (mx, menu_y, mw, mh) = wm.menu_rect(h);
+        fb.fill_rect(mx, menu_y, mw, mh, 0xFFC8_C8C8);
+        fb.draw_bevel_rect(mx, menu_y, mw, mh, true);
+        let entries = wm.menu_entries();
+        for (idx, (label, _)) in entries.iter().enumerate() {
+            let iy = menu_y + 8 + (idx as i32) * MENU_ITEM_H;
+            draw_text_5x7(fb, mx + 10, iy, label, 0xFF10_1010);
         }
     }
 

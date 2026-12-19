@@ -133,7 +133,13 @@ fn spawn_wayland_app(cmd: &str, socket_name: &str, x11_display: Option<&str>) {
     };
 
     for bin in candidates {
-        let mut proc_cmd = Command::new(bin);
+        let mut proc_cmd = if candidates.len() == 1 && bin.contains(' ') {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(bin);
+            c
+        } else {
+            Command::new(bin)
+        };
         proc_cmd
             .env("WAYLAND_DISPLAY", socket_name)
             .env("MOZ_ENABLE_WAYLAND", "1")
@@ -417,6 +423,10 @@ fn main() -> io::Result<()> {
     };
 
     let mut wm = WindowManager::default();
+    wm.load_menu_apps();
+    if !quiet {
+        println!("Menú Inicio: {} aplicaciones .desktop", wm.menu_apps.len());
+    }
     if let Some(scale) = cli_scale {
         wm.set_scale_factor(scale);
     }

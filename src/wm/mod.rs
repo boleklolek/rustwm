@@ -6,6 +6,7 @@
 
 pub mod layout;
 
+use crate::panel::desktop_entries::{DesktopApp, load_desktop_apps};
 use crate::script_bridge::WmEvent;
 pub use layout::WORKSPACE_COUNT;
 use layout::{
@@ -129,6 +130,31 @@ pub enum ClickEffect {
     LaunchApp(String),
 }
 
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub const MENU_PAGE_SIZE: usize = 10;
+pub const MENU_ITEM_H: i32 = 22;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuAction {
+    Launch { exec: String, terminal: bool },
+    MinimizeAll,
+    NextPage,
+    Exit,
+}
+
 /// Gestor de ventanas apiladas (orden bottom-to-top en `windows`).
 #[derive(Debug)]
 pub struct WindowManager {
@@ -136,6 +162,8 @@ pub struct WindowManager {
     pub focused_window: Option<u32>,
     pub active_workspace: usize,
     pub menu_open: bool,
+    pub menu_apps: Vec<DesktopApp>,
+    pub menu_page: usize,
     pub window_menu: Option<(u32, i32, i32)>,
     pub pending_events: Vec<WmEvent>,
     pub pending_spawns: Vec<String>,
@@ -161,6 +189,8 @@ impl Default for WindowManager {
             focused_window: None,
             active_workspace: 0,
             menu_open: false,
+            menu_apps: Vec::new(),
+            menu_page: 0,
             window_menu: None,
             pending_events: Vec::new(),
             pending_spawns: Vec::new(),
@@ -182,6 +212,68 @@ impl Default for WindowManager {
 }
 
 impl WindowManager {
+    pub fn load_menu_apps(&mut self) {
+        self.menu_apps = load_desktop_apps();
+        self.menu_page = 0;
+    }
+
+    pub fn menu_entries(&self) -> Vec<(String, MenuAction)> {
+        if self.menu_apps.is_empty() {
+            return vec![
+                (
+                    String::from("Terminal"),
+                    MenuAction::Launch {
+                        exec: String::from("terminal"),
+                        terminal: false,
+                    },
+                ),
+                (
+                    String::from("Navegador"),
+                    MenuAction::Launch {
+                        exec: String::from("browser"),
+                        terminal: false,
+                    },
+                ),
+                (String::from("Minimizar"), MenuAction::MinimizeAll),
+                (String::from("Cerrar"), MenuAction::Exit),
+            ];
+        }
+        let total_pages = self.menu_apps.len().div_ceil(MENU_PAGE_SIZE).max(1);
+        let page = self.menu_page % total_pages;
+        let start = page * MENU_PAGE_SIZE;
+        let end = (start + MENU_PAGE_SIZE).min(self.menu_apps.len());
+        let mut out: Vec<(String, MenuAction)> = self.menu_apps[start..end]
+            .iter()
+            .map(|app| {
+                (
+                    app.name.chars().take(28).collect(),
+                    MenuAction::Launch {
+                        exec: app.exec.clone(),
+                        terminal: app.terminal,
+                    },
+                )
+            })
+            .collect();
+        if total_pages > 1 {
+            out.push((
+                format!("Pag {}/{} >", page + 1, total_pages),
+                MenuAction::NextPage,
+            ));
+        }
+        out.push((String::from("Salir"), MenuAction::Exit));
+        out
+    }
+
+    pub fn menu_rect(&self, fb_h: i32) -> (i32, i32, i32, i32) {
+        if self.menu_apps.is_empty() {
+            return (MENU_X, fb_h - TASKBAR_HEIGHT - MENU_H, MENU_W, MENU_H);
+        }
+        let count = self.menu_entries().len() as i32;
+        let h = (count * MENU_ITEM_H + 8).max(48);
+        let w = 200;
+        (MENU_X, (fb_h - TASKBAR_HEIGHT - h).max(0), w, h)
+    }
+
     pub fn focused_window_ref(&self) -> Option<&Window> {
         let fid = self.focused_window?;
         self.windows.iter().find(|w| w.id == fid)
@@ -843,10 +935,11 @@ impl WindowManager {
             return Some(HitTarget::WindowMenuItem(win_id, idx));
         }
         if self.menu_open {
-            let menu_y = screen_h - TASKBAR_HEIGHT - MENU_H;
-            if x >= MENU_X && x < MENU_X + MENU_W && y >= menu_y && y < screen_h - TASKBAR_HEIGHT
-            {
-                let idx = ((y - menu_y) / 24).clamp(0, 3) as usize;
+            let (mx, menu_y, mw, mh) = self.menu_rect(screen_h);
+            if x >= mx && x < mx + mw && y >= menu_y && y < menu_y + mh {
+                let row_h = if self.menu_apps.is_empty() { 24 } else { MENU_ITEM_H };
+                let max_idx = self.menu_entries().len().saturating_sub(1);
+                let idx = ((y - menu_y - 4).max(0) / row_h).min(max_idx as i32) as usize;
                 return Some(HitTarget::MenuItem(idx));
             }
         }
@@ -1034,22 +1127,39 @@ impl WindowManager {
                 ClickEffect::Redraw
             }
             HitTarget::MenuItem(idx) => {
-                self.menu_open = false;
-                match idx {
-                    0 => ClickEffect::LaunchApp(String::from("terminal")),
-                    1 => ClickEffect::LaunchApp(String::from("browser")),
-                    2 => {
+                let entries = self.menu_entries();
+                let Some((_, action)) = entries.get(idx).cloned() else {
+                    self.menu_open = false;
+                    return ClickEffect::Redraw;
+                };
+                match action {
+                    MenuAction::NextPage => {
+                        let total_pages = self.menu_apps.len().div_ceil(MENU_PAGE_SIZE).max(1);
+                        self.menu_page = (self.menu_page + 1) % total_pages;
+                        ClickEffect::Redraw
+                    }
+                    MenuAction::Launch { exec, terminal } => {
+                        self.menu_open = false;
+                        let cmd = if terminal {
+                            format!("alacritty -e sh -c {}", shell_quote(&exec))
+                        } else {
+                            exec
+                        };
+                        ClickEffect::LaunchApp(cmd)
+                    }
+                    MenuAction::MinimizeAll => {
+                        self.menu_open = false;
                         for win in &mut self.windows {
                             win.state = WindowState::Minimized;
                         }
                         self.focused_window = None;
                         ClickEffect::Redraw
                     }
-                    3 => {
+                    MenuAction::Exit => {
+                        self.menu_open = false;
                         self.exit_requested = true;
                         ClickEffect::ExitSession
                     }
-                    _ => ClickEffect::Redraw,
                 }
             }
             HitTarget::TaskbarWindow(id) => {
