@@ -5,6 +5,7 @@ mod protocol;
 mod script_bridge;
 mod wire;
 mod wm;
+mod xwayland;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -37,6 +38,7 @@ use protocol::xdg::{send_toplevel_close, send_toplevel_configure, send_toplevel_
 use script_bridge::{NoopScriptRuntime, RustrixRuntime, ScriptRuntime, WmEvent, dispatch_events};
 use wire::{WaylandMessage, recv_msg, send_msg};
 use wm::{ClickEffect, HitTarget, OutputInfo, SnapSide, WindowManager, WmAction};
+use xwayland::{XWaylandEvent, XWaylandManager};
 
 fn parse_outputs_spec(spec: &str) -> Vec<OutputInfo> {
     let trimmed = spec.trim();
@@ -94,7 +96,36 @@ fn parse_outputs_spec(spec: &str) -> Vec<OutputInfo> {
     out
 }
 
-fn spawn_wayland_app(cmd: &str, socket_name: &str) {
+fn ensure_xwayland_started(
+    xwayland: &mut Option<XWaylandManager>,
+    next_client_id: &mut u64,
+    streams: &mut HashMap<u64, UnixStream>,
+    clients: &mut HashMap<u64, ClientState>,
+    quiet: bool,
+) -> Option<String> {
+    let xwl = xwayland.as_mut()?;
+    if !xwl.is_running() {
+        let cid = *next_client_id;
+        *next_client_id += 1;
+        match xwl.spawn_on_demand(cid) {
+            Ok(wl_stream) => {
+                if !quiet {
+                    println!("[+] XWayland lanzado bajo demanda (cliente {cid})");
+                }
+                streams.insert(cid, wl_stream);
+                clients.insert(cid, ClientState::new(cid));
+            }
+            Err(e) => {
+                eprintln!("[!] No se pudo lanzar Xwayland: {e}");
+                *xwayland = None;
+                return None;
+            }
+        }
+    }
+    Some(xwl.display_env())
+}
+
+fn spawn_wayland_app(cmd: &str, socket_name: &str, x11_display: Option<&str>) {
     let candidates: &[&str] = match cmd {
         "terminal" => &["alacritty", "kitty", "gnome-terminal", "xterm"],
         "browser" => &["firefox", "chromium", "google-chrome-stable"],
@@ -102,14 +133,17 @@ fn spawn_wayland_app(cmd: &str, socket_name: &str) {
     };
 
     for bin in candidates {
-        if Command::new(bin)
+        let mut proc_cmd = Command::new(bin);
+        proc_cmd
             .env("WAYLAND_DISPLAY", socket_name)
             .env("MOZ_ENABLE_WAYLAND", "1")
-            .env_remove("DISPLAY")
-            .stdin(Stdio::null())
-            .spawn()
-            .is_ok()
-        {
+            .stdin(Stdio::null());
+        if let Some(disp) = x11_display {
+            proc_cmd.env("DISPLAY", disp);
+        } else {
+            proc_cmd.env_remove("DISPLAY");
+        }
+        if proc_cmd.spawn().is_ok() {
             return;
         }
     }
@@ -215,6 +249,8 @@ fn main() -> io::Result<()> {
     let use_drm = args.iter().any(|a| a == "--drm");
     let quiet = args.iter().any(|a| a == "--quiet");
     let no_script = args.iter().any(|a| a == "--no-script");
+    let no_xwayland = args.iter().any(|a| a == "--no-xwayland");
+    let eager_xwayland = args.iter().any(|a| a == "--xwayland");
     let cli_render_mode = args
         .iter()
         .find_map(|a| {
@@ -363,6 +399,22 @@ fn main() -> io::Result<()> {
         println!("Frame PPM en: {:?}", ppm_path);
     }
     println!("Prueba con: WAYLAND_DISPLAY={} wayland-info", socket_name);
+    let mut xwayland = if !no_xwayland {
+        match XWaylandManager::new_lazy() {
+            Ok(xwl) => {
+                println!("XWayland bajo demanda en DISPLAY={}", xwl.display_env());
+                Some(xwl)
+            }
+            Err(e) => {
+                if !quiet {
+                    eprintln!("[!] XWayland lazy deshabilitado: {e}");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut wm = WindowManager::default();
     if let Some(scale) = cli_scale {
@@ -475,6 +527,15 @@ fn main() -> io::Result<()> {
     let mut streams: HashMap<u64, UnixStream> = HashMap::new();
     let mut clients: HashMap<u64, ClientState> = HashMap::new();
     let mut next_client_id: u64 = 1;
+    if eager_xwayland {
+        let _ = ensure_xwayland_started(
+            &mut xwayland,
+            &mut next_client_id,
+            &mut streams,
+            &mut clients,
+            quiet,
+        );
+    }
     let mut cursor_x = (fb_w as i32) / 2;
     let mut cursor_y = (fb_h as i32) / 2;
     let mut dragging: Option<DragMode> = None;
@@ -554,6 +615,15 @@ fn main() -> io::Result<()> {
             });
             idx
         });
+        let xwl_wm_idx = xwayland.as_ref().and_then(|x| x.wm_fd()).map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            });
+            idx
+        });
 
         let timeout_ms = if use_drm { ms_until_next_minute() } else { -1 };
         // SAFETY: `pollfds` es un buffer contiguo válido con longitud `pollfds.len()`.
@@ -591,6 +661,33 @@ fn main() -> io::Result<()> {
         let mut frame_damage: Option<DirtyRect> = None;
         let mut cursor_dirty = false;
         let mut to_remove = Vec::new();
+
+        if let Some(idx) = xwl_wm_idx
+            && pollfds[idx].revents & POLLIN != 0
+            && let Some(xwl) = xwayland.as_mut()
+        {
+            let xwl_cid = xwl.wl_client_id.unwrap_or(0);
+            for ev in xwl.poll_wm_events() {
+                match ev {
+                    XWaylandEvent::MapSurface {
+                        xwin,
+                        wl_surface_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => {
+                        wm.create_x11_window(xwl_cid, wl_surface_id, xwin, x, y, width, height);
+                        add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                    }
+                    XWaylandEvent::UnmapWindow { xwin } => {
+                        if wm.remove_x11_window(xwin) {
+                            add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                        }
+                    }
+                }
+            }
+        }
 
         if ready == 0 && use_drm {
             let now_clock = current_clock_hhmm();
@@ -800,18 +897,36 @@ fn main() -> io::Result<()> {
                                             client_id,
                                             toplevel_id,
                                         } => {
-                                            let key = (client_id, toplevel_id);
-                                            let already_requested = !pending_close.insert(key);
-                                            let send_ok = streams
-                                                .get(&client_id)
-                                                .is_some_and(|s| send_toplevel_close(s, toplevel_id).is_ok());
-                                            if already_requested || !send_ok {
-                                                pending_close.remove(&key);
-                                                wm.remove_by_toplevel(client_id, toplevel_id);
-                                                add_damage(
-                                                    &mut frame_damage,
-                                                    DirtyRect::full(fb_w, fb_h),
-                                                );
+                                            if toplevel_id == 0 {
+                                                if let Some(xwin) = wm
+                                                    .windows
+                                                    .iter()
+                                                    .find(|w| w.client_id == client_id && w.x11_window.is_some())
+                                                    .and_then(|w| w.x11_window)
+                                                {
+                                                    if let Some(xwl) = xwayland.as_mut() {
+                                                        xwl.close_window(xwin);
+                                                    }
+                                                    wm.remove_x11_window(xwin);
+                                                    add_damage(
+                                                        &mut frame_damage,
+                                                        DirtyRect::full(fb_w, fb_h),
+                                                    );
+                                                }
+                                            } else {
+                                                let key = (client_id, toplevel_id);
+                                                let already_requested = !pending_close.insert(key);
+                                                let send_ok = streams
+                                                    .get(&client_id)
+                                                    .is_some_and(|s| send_toplevel_close(s, toplevel_id).is_ok());
+                                                if already_requested || !send_ok {
+                                                    pending_close.remove(&key);
+                                                    wm.remove_by_toplevel(client_id, toplevel_id);
+                                                    add_damage(
+                                                        &mut frame_damage,
+                                                        DirtyRect::full(fb_w, fb_h),
+                                                    );
+                                                }
                                             }
                                         }
                                         ClickEffect::ConfigureWindow {
@@ -842,7 +957,14 @@ fn main() -> io::Result<()> {
                                             );
                                         }
                                         ClickEffect::LaunchApp(app) => {
-                                            spawn_wayland_app(&app, &socket_name);
+                                            let disp = ensure_xwayland_started(
+                                                &mut xwayland,
+                                                &mut next_client_id,
+                                                &mut streams,
+                                                &mut clients,
+                                                quiet,
+                                            );
+                                            spawn_wayland_app(&app, &socket_name, disp.as_deref());
                                             add_damage(
                                                 &mut frame_damage,
                                                 DirtyRect::full(fb_w, fb_h),
@@ -917,7 +1039,14 @@ fn main() -> io::Result<()> {
                                 }
                                 28 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+Enter abre terminal
-                                    spawn_wayland_app("terminal", &socket_name);
+                                    let disp = ensure_xwayland_started(
+                                        &mut xwayland,
+                                        &mut next_client_id,
+                                        &mut streams,
+                                        &mut clients,
+                                        quiet,
+                                    );
+                                    spawn_wayland_app("terminal", &socket_name, disp.as_deref());
                                 }
                                 57 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+Space abre/cierra el menú Inicio
@@ -1095,7 +1224,14 @@ fn main() -> io::Result<()> {
                     break;
                 }
                 for cmd in wm.drain_spawns() {
-                    spawn_wayland_app(&cmd, &socket_name);
+                    let disp = ensure_xwayland_started(
+                        &mut xwayland,
+                        &mut next_client_id,
+                        &mut streams,
+                        &mut clients,
+                        quiet,
+                    );
+                    spawn_wayland_app(&cmd, &socket_name, disp.as_deref());
                 }
                 pending_close.retain(|&(cid, tid)| {
                     wm.windows

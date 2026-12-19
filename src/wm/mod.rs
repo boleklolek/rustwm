@@ -89,6 +89,7 @@ pub struct Window {
     pub min_height: u32,
     pub max_width: u32,
     pub max_height: u32,
+    pub x11_window: Option<u32>,
 }
 
 /// Acciones de alto nivel sobre el WM (invocables por UI o scripts `rustrix`).
@@ -267,6 +268,70 @@ impl WindowManager {
         std::mem::take(&mut self.pending_configures)
     }
 
+    /// Registra una ventana X11 (XWayland) respaldada por un `wl_surface`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_x11_window(
+        &mut self,
+        client_id: u64,
+        surface_id: u32,
+        xwin: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> u32 {
+        if let Some(existing) = self.windows.iter_mut().find(|w| w.x11_window == Some(xwin)) {
+            existing.surface_id = surface_id;
+            return existing.id;
+        }
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        let cascade = ((id - 1) % 8) as i32 * 28;
+        let wx = if x > 0 { x } else { 40 + cascade };
+        let wy = if y > 0 { y } else { 40 + cascade };
+        let title = format!("X11:{xwin:#x}");
+        let window = Window {
+            id,
+            client_id,
+            surface_id,
+            xdg_surface_id: 0,
+            toplevel_id: 0,
+            title: title.clone(),
+            app_id: String::from("xwayland"),
+            x: wx,
+            y: wy,
+            width: width.max(160),
+            height: height.max(100),
+            buffer_id: None,
+            state: WindowState::Normal,
+            workspace: self.active_workspace,
+            committed: true,
+            min_width: 80,
+            min_height: 60,
+            max_width: 0,
+            max_height: 0,
+            x11_window: Some(xwin),
+        };
+        self.windows.push(window);
+        self.focused_window = Some(id);
+        self.pending_events.push(WmEvent::WindowCreated {
+            id,
+            title,
+            app_id: String::from("xwayland"),
+        });
+        id
+    }
+
+    pub fn remove_x11_window(&mut self, xwin: u32) -> bool {
+        let before = self.windows.len();
+        self.windows.retain(|w| w.x11_window != Some(xwin));
+        let removed = self.windows.len() != before;
+        if removed && self.focused_window.is_some_and(|fid| !self.windows.iter().any(|w| w.id == fid)) {
+            self.focused_window = self.windows.last().map(|w| w.id);
+        }
+        removed
+    }
+
     pub fn take_interactive_drag(&mut self) -> Option<(u32, Option<u8>)> {
         self.pending_interactive_drag.take()
     }
@@ -373,6 +438,7 @@ impl WindowManager {
             min_height: 100,
             max_width: 0,
             max_height: 0,
+            x11_window: None,
         };
 
         self.windows.push(window);
