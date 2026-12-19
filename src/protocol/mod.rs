@@ -119,6 +119,7 @@ pub struct ClientState {
     pub xdg: XdgState,
     pub pointer_ids: Vec<u32>,
     pub keyboard_ids: Vec<u32>,
+    pub seat_versions: HashMap<u32, u32>,
     pub cursor_surface: Option<(u32, i32, i32)>,
     pub data_device_ids: Vec<u32>,
     pub data_sources: HashMap<u32, Vec<String>>,
@@ -150,6 +151,7 @@ impl ClientState {
             xdg: XdgState::default(),
             pointer_ids: Vec::new(),
             keyboard_ids: Vec::new(),
+            seat_versions: HashMap::new(),
             cursor_surface: None,
             data_device_ids: Vec::new(),
             data_sources: HashMap::new(),
@@ -370,7 +372,8 @@ impl ClientState {
                 send_msg(stream, &serialize_shm_format(new_id, WL_SHM_FORMAT_XRGB8888), &[])?;
             }
             ObjectKind::Seat => {
-                send_seat_info(stream, new_id, "seat0")?;
+                self.seat_versions.insert(new_id, version);
+                send_seat_info(stream, new_id, "seat0", version)?;
             }
             ObjectKind::Output => {
                 send_output_info(stream, new_id, 1024, 768, 60_000, "HEADLESS-1")?;
@@ -598,7 +601,8 @@ impl ClientState {
                 let kbd_id = read_u32(&msg.payload, 0)?;
                 self.objects.insert(kbd_id, ObjectKind::Keyboard);
                 self.keyboard_ids.push(kbd_id);
-                send_keyboard_init(stream, kbd_id)?;
+                let seat_ver = self.seat_versions.get(&msg.object_id).copied().unwrap_or(5);
+                send_keyboard_init(stream, kbd_id, seat_ver)?;
                 println!("    [wl_seat::get_keyboard] keyboard={kbd_id}");
             }
             WL_SEAT_RELEASE_OPCODE => {

@@ -41,8 +41,12 @@ unsafe extern "C" {
     fn memfd_create(name: *const u8, flags: u32) -> i32;
 }
 
-/// Envía `wl_keyboard::keymap` (XKB_V1) y `wl_keyboard::repeat_info` al cliente.
-pub fn send_keyboard_init(stream: &UnixStream, keyboard_id: u32) -> io::Result<()> {
+/// Envía `wl_keyboard::keymap` (XKB_V1) y (si `seat_version >= 4`) `wl_keyboard::repeat_info` al cliente.
+pub fn send_keyboard_init(
+    stream: &UnixStream,
+    keyboard_id: u32,
+    seat_version: u32,
+) -> io::Result<()> {
     const MINIMAL_XKB: &[u8] = b"xkb_keymap {\n\txkb_keycodes { include \"evdev+aliases(qwerty)\" };\n\txkb_types { include \"complete\" };\n\txkb_compat { include \"complete\" };\n\txkb_symbols { include \"pc+us+inet(evdev)\" };\n};\n\0";
 
     // SAFETY: cadena terminada en NUL válida para `memfd_create`.
@@ -64,25 +68,34 @@ pub fn send_keyboard_init(stream: &UnixStream, keyboard_id: u32) -> io::Result<(
         )?;
     }
 
-    let mut repeat = Vec::with_capacity(8);
-    repeat.extend_from_slice(&25i32.to_ne_bytes()); // rate: 25 chars/sec
-    repeat.extend_from_slice(&600i32.to_ne_bytes()); // delay: 600 ms
-    send_msg(
-        stream,
-        &WaylandMessage::serialize(keyboard_id, WL_KEYBOARD_REPEAT_INFO_EVENT, &repeat),
-        &[],
-    )?;
+    if seat_version >= 4 {
+        let mut repeat = Vec::with_capacity(8);
+        repeat.extend_from_slice(&25i32.to_ne_bytes()); // rate: 25 chars/sec
+        repeat.extend_from_slice(&600i32.to_ne_bytes()); // delay: 600 ms
+        send_msg(
+            stream,
+            &WaylandMessage::serialize(keyboard_id, WL_KEYBOARD_REPEAT_INFO_EVENT, &repeat),
+            &[],
+        )?;
+    }
     Ok(())
 }
 
-/// Envía `wl_seat::capabilities` y `wl_seat::name` al hacer bind.
-pub fn send_seat_info(stream: &UnixStream, seat_id: u32, name: &str) -> io::Result<()> {
+/// Envía `wl_seat::capabilities` y (si `version >= 2`) `wl_seat::name` al hacer bind.
+pub fn send_seat_info(
+    stream: &UnixStream,
+    seat_id: u32,
+    name: &str,
+    version: u32,
+) -> io::Result<()> {
     let caps = WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD;
     let caps_ev = WaylandMessage::serialize(seat_id, WL_SEAT_CAPABILITIES_EVENT, &caps.to_ne_bytes());
     send_msg(stream, &caps_ev, &[])?;
 
-    let name_ev = WaylandMessage::serialize(seat_id, WL_SEAT_NAME_EVENT, &encode_wl_string(name));
-    send_msg(stream, &name_ev, &[])?;
+    if version >= 2 {
+        let name_ev = WaylandMessage::serialize(seat_id, WL_SEAT_NAME_EVENT, &encode_wl_string(name));
+        send_msg(stream, &name_ev, &[])?;
+    }
     Ok(())
 }
 
