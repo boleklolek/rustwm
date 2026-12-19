@@ -3,17 +3,20 @@
 //! Muestra botón de inicio, lista de ventanas activas/minimizadas y reloj.
 
 pub mod desktop_entries;
+pub mod icons;
+pub mod png;
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::ppm::{Framebuffer, draw_text_5x7};
+use crate::panel::icons::draw_app_icon_14x14;
 use crate::wm::layout::{
     CLOCK_MIN_W, START_BTN_W, START_BTN_X, SYS_MON_W, TASKBAR_BTN_H, TASKBAR_BTN_Y_OFF,
     TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W, WORKSPACE_COUNT, WS_BTN_GAP, WS_BTN_W,
     taskbar_items_start_x, workspace_switcher_x,
 };
-use crate::wm::{MENU_ITEM_H, WindowManager};
+use crate::wm::{MENU_ITEM_H, MenuEntry, MenuHover, WindowManager};
 
 struct SysStatsCache {
     last_read: Instant,
@@ -198,13 +201,21 @@ pub fn render_taskbar(fb: &mut Framebuffer, wm: &WindowManager, clock_text: &str
     draw_text_5x7(fb, START_BTN_X + 10, y + 11, "Menu", 0xFF10_1010);
 
     if wm.menu_open {
-        let (mx, menu_y, mw, mh) = wm.menu_rect(h);
-        fb.fill_rect(mx, menu_y, mw, mh, 0xFFC8_C8C8);
-        fb.draw_bevel_rect(mx, menu_y, mw, mh, true);
-        let entries = wm.menu_entries();
-        for (idx, (label, _)) in entries.iter().enumerate() {
-            let iy = menu_y + 8 + (idx as i32) * MENU_ITEM_H;
-            draw_text_5x7(fb, mx + 10, iy, label, 0xFF10_1010);
+        let (lx, ly, lw, lh) = wm.menu_left_rect(h);
+        let left_entries = wm.menu_entries();
+        let hover_left = match wm.menu_hover {
+            Some(MenuHover::Left(i)) => Some(i),
+            _ => None,
+        };
+        render_menu_column(fb, lx, ly, lw, lh, &left_entries, hover_left);
+
+        if let Some((rx, ry, rw, rh)) = wm.menu_right_rect(h) {
+            let right_entries = wm.menu_subentries();
+            let hover_right = match wm.menu_hover {
+                Some(MenuHover::Right(i)) => Some(i),
+                _ => None,
+            };
+            render_menu_column(fb, rx, ry, rw, rh, &right_entries, hover_right);
         }
     }
 
@@ -265,5 +276,35 @@ pub fn render_taskbar(fb: &mut Framebuffer, wm: &WindowManager, clock_text: &str
         draw_text_5x7(fb, item_x + 6, y + 11, &label, 0xFF10_1010);
 
         item_x += TASKBAR_ITEM_W + TASKBAR_ITEM_GAP;
+    }
+}
+
+fn render_menu_column(
+    fb: &mut Framebuffer,
+    mx: i32,
+    my: i32,
+    mw: i32,
+    mh: i32,
+    entries: &[MenuEntry],
+    hovered_idx: Option<usize>,
+) {
+    fb.fill_rect(mx, my, mw, mh, 0xFFC8_C8C8);
+    fb.draw_bevel_rect(mx, my, mw, mh, true);
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let row_y = my + 4 + (idx as i32) * MENU_ITEM_H;
+        let highlighted = hovered_idx == Some(idx) || entry.active;
+        let text_color = if highlighted {
+            fb.fill_rect(mx + 3, row_y, mw - 6, MENU_ITEM_H, 0xFF1E_4E9E);
+            0xFFFF_FFFF
+        } else {
+            0xFF10_1010
+        };
+
+        draw_app_icon_14x14(fb, mx + 6, row_y + 4, entry.icon_name.as_deref(), entry.icon);
+        draw_text_5x7(fb, mx + 25, row_y + 7, &entry.label, text_color);
+        if entry.has_submenu {
+            draw_text_5x7(fb, mx + mw - 14, row_y + 7, ">", text_color);
+        }
     }
 }

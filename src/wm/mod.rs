@@ -6,7 +6,8 @@
 
 pub mod layout;
 
-use crate::panel::desktop_entries::{DesktopApp, load_desktop_apps};
+use crate::panel::desktop_entries::{DesktopApp, MenuCategory, load_desktop_apps};
+use crate::panel::icons::IconKind;
 use crate::script_bridge::WmEvent;
 pub use layout::WORKSPACE_COUNT;
 use layout::{
@@ -130,26 +131,35 @@ pub enum ClickEffect {
     LaunchApp(String),
 }
 
-fn shell_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
 pub const MENU_PAGE_SIZE: usize = 10;
 pub const MENU_ITEM_H: i32 = 22;
+pub const MENU_LEFT_W: i32 = 176;
+pub const MENU_RIGHT_W: i32 = 230;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuHover {
+    Left(usize),
+    Right(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub label: String,
+    pub icon: IconKind,
+    pub icon_name: Option<String>,
+    pub has_submenu: bool,
+    pub active: bool,
+    pub action: MenuAction,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
-    Launch { exec: String, terminal: bool },
+    SelectCategory(MenuCategory),
+    Launch {
+        exec: String,
+        terminal: bool,
+        working_dir: Option<String>,
+    },
     MinimizeAll,
     NextPage,
     Exit,
@@ -163,7 +173,9 @@ pub struct WindowManager {
     pub active_workspace: usize,
     pub menu_open: bool,
     pub menu_apps: Vec<DesktopApp>,
+    pub menu_category: Option<MenuCategory>,
     pub menu_page: usize,
+    pub menu_hover: Option<MenuHover>,
     pub window_menu: Option<(u32, i32, i32)>,
     pub pending_events: Vec<WmEvent>,
     pub pending_spawns: Vec<String>,
@@ -190,7 +202,9 @@ impl Default for WindowManager {
             active_workspace: 0,
             menu_open: false,
             menu_apps: Vec::new(),
+            menu_category: None,
             menu_page: 0,
+            menu_hover: None,
             window_menu: None,
             pending_events: Vec::new(),
             pending_spawns: Vec::new(),
@@ -214,64 +228,258 @@ impl Default for WindowManager {
 impl WindowManager {
     pub fn load_menu_apps(&mut self) {
         self.menu_apps = load_desktop_apps();
+        self.menu_category = None;
         self.menu_page = 0;
+        self.menu_hover = None;
     }
 
-    pub fn menu_entries(&self) -> Vec<(String, MenuAction)> {
+    pub fn toggle_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+        if self.menu_open {
+            self.menu_category = None;
+            self.menu_page = 0;
+            self.menu_hover = None;
+        }
+    }
+
+    fn apps_in_category(&self, cat: MenuCategory) -> Vec<&DesktopApp> {
+        self.menu_apps
+            .iter()
+            .filter(|app| app.category == cat)
+            .collect()
+    }
+
+    pub fn menu_entries(&self) -> Vec<MenuEntry> {
         if self.menu_apps.is_empty() {
             return vec![
-                (
-                    String::from("Terminal"),
-                    MenuAction::Launch {
+                MenuEntry {
+                    label: String::from("Terminal"),
+                    icon: IconKind::Terminal,
+                    icon_name: None,
+                    has_submenu: false,
+                    active: false,
+                    action: MenuAction::Launch {
                         exec: String::from("terminal"),
                         terminal: false,
+                        working_dir: None,
                     },
-                ),
-                (
-                    String::from("Navegador"),
-                    MenuAction::Launch {
+                },
+                MenuEntry {
+                    label: String::from("Navegador"),
+                    icon: IconKind::Browser,
+                    icon_name: None,
+                    has_submenu: false,
+                    active: false,
+                    action: MenuAction::Launch {
                         exec: String::from("browser"),
                         terminal: false,
+                        working_dir: None,
                     },
-                ),
-                (String::from("Minimizar"), MenuAction::MinimizeAll),
-                (String::from("Cerrar"), MenuAction::Exit),
+                },
+                MenuEntry {
+                    label: String::from("Minimizar"),
+                    icon: IconKind::Minimize,
+                    icon_name: None,
+                    has_submenu: false,
+                    active: false,
+                    action: MenuAction::MinimizeAll,
+                },
+                MenuEntry {
+                    label: String::from("Cerrar"),
+                    icon: IconKind::Exit,
+                    icon_name: None,
+                    has_submenu: false,
+                    active: false,
+                    action: MenuAction::Exit,
+                },
             ];
         }
-        let total_pages = self.menu_apps.len().div_ceil(MENU_PAGE_SIZE).max(1);
-        let page = self.menu_page % total_pages;
-        let start = page * MENU_PAGE_SIZE;
-        let end = (start + MENU_PAGE_SIZE).min(self.menu_apps.len());
-        let mut out: Vec<(String, MenuAction)> = self.menu_apps[start..end]
-            .iter()
-            .map(|app| {
-                (
-                    app.name.chars().take(28).collect(),
-                    MenuAction::Launch {
-                        exec: app.exec.clone(),
-                        terminal: app.terminal,
-                    },
-                )
-            })
-            .collect();
-        if total_pages > 1 {
-            out.push((
-                format!("Pag {}/{} >", page + 1, total_pages),
-                MenuAction::NextPage,
-            ));
+
+        let mut out = Vec::new();
+        for cat in MenuCategory::ALL {
+            if self.menu_apps.iter().any(|app| app.category == cat) {
+                out.push(MenuEntry {
+                    label: String::from(cat.label()),
+                    icon: IconKind::from_category(cat),
+                    icon_name: None,
+                    has_submenu: true,
+                    active: self.menu_category == Some(cat),
+                    action: MenuAction::SelectCategory(cat),
+                });
+            }
         }
-        out.push((String::from("Salir"), MenuAction::Exit));
+        out.push(MenuEntry {
+            label: String::from("Terminal"),
+            icon: IconKind::Terminal,
+            icon_name: None,
+            has_submenu: false,
+            active: false,
+            action: MenuAction::Launch {
+                exec: String::from("terminal"),
+                terminal: false,
+                working_dir: None,
+            },
+        });
+        out.push(MenuEntry {
+            label: String::from("Minimizar"),
+            icon: IconKind::Minimize,
+            icon_name: None,
+            has_submenu: false,
+            active: false,
+            action: MenuAction::MinimizeAll,
+        });
+        out.push(MenuEntry {
+            label: String::from("Salir"),
+            icon: IconKind::Exit,
+            icon_name: None,
+            has_submenu: false,
+            active: false,
+            action: MenuAction::Exit,
+        });
         out
     }
 
-    pub fn menu_rect(&self, fb_h: i32) -> (i32, i32, i32, i32) {
+    pub fn menu_subentries(&self) -> Vec<MenuEntry> {
+        let Some(cat) = self.menu_category else {
+            return Vec::new();
+        };
+        let cat_apps = self.apps_in_category(cat);
+        if cat_apps.is_empty() {
+            return Vec::new();
+        }
+        let total_pages = cat_apps.len().div_ceil(MENU_PAGE_SIZE).max(1);
+        let page = self.menu_page % total_pages;
+        let start = page * MENU_PAGE_SIZE;
+        let end = (start + MENU_PAGE_SIZE).min(cat_apps.len());
+        let mut out: Vec<MenuEntry> = cat_apps[start..end]
+            .iter()
+            .map(|app| MenuEntry {
+                label: app.name.chars().take(28).collect(),
+                icon: IconKind::for_app(&app.name, app.icon.as_deref(), app.category),
+                icon_name: app.icon.clone(),
+                has_submenu: false,
+                active: false,
+                action: MenuAction::Launch {
+                    exec: app.exec.clone(),
+                    terminal: app.terminal,
+                    working_dir: app.working_dir.clone(),
+                },
+            })
+            .collect();
+        if total_pages > 1 {
+            out.push(MenuEntry {
+                label: format!("Pag {}/{} >", page + 1, total_pages),
+                icon: IconKind::NextPage,
+                icon_name: None,
+                has_submenu: false,
+                active: false,
+                action: MenuAction::NextPage,
+            });
+        }
+        out
+    }
+
+    pub fn menu_left_rect(&self, fb_h: i32) -> (i32, i32, i32, i32) {
         if self.menu_apps.is_empty() {
             return (MENU_X, fb_h - TASKBAR_HEIGHT - MENU_H, MENU_W, MENU_H);
         }
         let count = self.menu_entries().len() as i32;
         let h = (count * MENU_ITEM_H + 8).max(48);
-        let w = 200;
-        (MENU_X, (fb_h - TASKBAR_HEIGHT - h).max(0), w, h)
+        (MENU_X, (fb_h - TASKBAR_HEIGHT - h).max(0), MENU_LEFT_W, h)
+    }
+
+    pub fn menu_right_rect(&self, fb_h: i32) -> Option<(i32, i32, i32, i32)> {
+        let sub = self.menu_subentries();
+        if sub.is_empty() {
+            return None;
+        }
+        let (lx, _ly, lw, _lh) = self.menu_left_rect(fb_h);
+        let count = sub.len() as i32;
+        let h = (count * MENU_ITEM_H + 8).max(48);
+        let rx = lx + lw;
+        let ry = (fb_h - TASKBAR_HEIGHT - h).max(0);
+        Some((rx, ry, MENU_RIGHT_W, h))
+    }
+
+    pub fn menu_rect(&self, fb_h: i32) -> (i32, i32, i32, i32) {
+        let (lx, ly, lw, lh) = self.menu_left_rect(fb_h);
+        if let Some((rx, ry, rw, rh)) = self.menu_right_rect(fb_h) {
+            let top = ly.min(ry);
+            let bottom = (ly + lh).max(ry + rh);
+            let right = rx + rw;
+            (lx, top, right - lx, bottom - top)
+        } else {
+            (lx, ly, lw, lh)
+        }
+    }
+
+    pub fn handle_pointer_motion(&mut self, x: i32, y: i32, _screen_w: i32, screen_h: i32) -> bool {
+        if !self.menu_open {
+            return false;
+        }
+        let prev_hover = self.menu_hover;
+        let prev_cat = self.menu_category;
+
+        let (lx, ly, lw, lh) = self.menu_left_rect(screen_h);
+        if x >= lx && x < lx + lw && y >= ly && y < ly + lh {
+            let row_h = if self.menu_apps.is_empty() { 24 } else { MENU_ITEM_H };
+            let entries = self.menu_entries();
+            if !entries.is_empty() {
+                let idx = ((y - ly - 4).max(0) / row_h).min(entries.len() as i32 - 1) as usize;
+                self.menu_hover = Some(MenuHover::Left(idx));
+                if let Some(entry) = entries.get(idx)
+                    && let MenuAction::SelectCategory(cat) = entry.action
+                    && self.menu_category != Some(cat)
+                {
+                    self.menu_category = Some(cat);
+                    self.menu_page = 0;
+                }
+            }
+        } else if let Some((rx, ry, rw, rh)) = self.menu_right_rect(screen_h)
+            && x >= rx
+            && x < rx + rw
+            && y >= ry
+            && y < ry + rh
+        {
+            let sub = self.menu_subentries();
+            if !sub.is_empty() {
+                let idx = ((y - ry - 4).max(0) / MENU_ITEM_H).min(sub.len() as i32 - 1) as usize;
+                self.menu_hover = Some(MenuHover::Right(idx));
+            }
+        } else {
+            self.menu_hover = None;
+        }
+
+        self.menu_hover != prev_hover || self.menu_category != prev_cat
+    }
+
+    pub fn handle_menu_scroll(&mut self, x: i32, y: i32, screen_h: i32, value: i32) -> bool {
+        if !self.menu_open || value == 0 {
+            return false;
+        }
+        let Some(cat) = self.menu_category else {
+            return false;
+        };
+        let in_right = self
+            .menu_right_rect(screen_h)
+            .is_some_and(|(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh);
+        let (lx, ly, lw, lh) = self.menu_left_rect(screen_h);
+        let in_left = x >= lx && x < lx + lw && y >= ly && y < ly + lh;
+        if !in_right && !in_left {
+            return false;
+        }
+
+        let count = self.apps_in_category(cat).len();
+        let total_pages = count.div_ceil(MENU_PAGE_SIZE).max(1);
+        if total_pages <= 1 {
+            return false;
+        }
+        if value > 0 {
+            self.menu_page = (self.menu_page + 1) % total_pages;
+        } else {
+            self.menu_page = (self.menu_page + total_pages - 1) % total_pages;
+        }
+        true
     }
 
     pub fn focused_window_ref(&self) -> Option<&Window> {
@@ -935,7 +1143,17 @@ impl WindowManager {
             return Some(HitTarget::WindowMenuItem(win_id, idx));
         }
         if self.menu_open {
-            let (mx, menu_y, mw, mh) = self.menu_rect(screen_h);
+            if let Some((rx, ry, rw, rh)) = self.menu_right_rect(screen_h)
+                && x >= rx
+                && x < rx + rw
+                && y >= ry
+                && y < ry + rh
+            {
+                let max_idx = self.menu_subentries().len().saturating_sub(1);
+                let idx = ((y - ry - 4).max(0) / MENU_ITEM_H).min(max_idx as i32) as usize;
+                return Some(HitTarget::MenuSubItem(idx));
+            }
+            let (mx, menu_y, mw, mh) = self.menu_left_rect(screen_h);
             if x >= mx && x < mx + mw && y >= menu_y && y < menu_y + mh {
                 let row_h = if self.menu_apps.is_empty() { 24 } else { MENU_ITEM_H };
                 let max_idx = self.menu_entries().len().saturating_sub(1);
@@ -1061,6 +1279,62 @@ impl WindowManager {
         None
     }
 
+    fn execute_menu_action(&mut self, action: MenuAction) -> ClickEffect {
+        match action {
+            MenuAction::SelectCategory(cat) => {
+                if self.menu_category == Some(cat) {
+                    self.menu_category = None;
+                } else {
+                    self.menu_category = Some(cat);
+                }
+                self.menu_page = 0;
+                ClickEffect::Redraw
+            }
+            MenuAction::NextPage => {
+                if let Some(cat) = self.menu_category {
+                    let count = self.apps_in_category(cat).len();
+                    let total_pages = count.div_ceil(MENU_PAGE_SIZE).max(1);
+                    self.menu_page = (self.menu_page + 1) % total_pages;
+                }
+                ClickEffect::Redraw
+            }
+            MenuAction::Launch {
+                exec,
+                terminal,
+                working_dir,
+            } => {
+                self.menu_open = false;
+                self.menu_hover = None;
+                let base = if terminal {
+                    format!("__TERM__:{exec}")
+                } else {
+                    exec
+                };
+                let cmd = if let Some(dir) = working_dir {
+                    format!("__CWD__:{dir}\n{base}")
+                } else {
+                    base
+                };
+                ClickEffect::LaunchApp(cmd)
+            }
+            MenuAction::MinimizeAll => {
+                self.menu_open = false;
+                self.menu_hover = None;
+                for win in &mut self.windows {
+                    win.state = WindowState::Minimized;
+                }
+                self.focused_window = None;
+                ClickEffect::Redraw
+            }
+            MenuAction::Exit => {
+                self.menu_open = false;
+                self.menu_hover = None;
+                self.exit_requested = true;
+                ClickEffect::ExitSession
+            }
+        }
+    }
+
     /// Procesa un clic izquierdo en `(x, y)` y devuelve el efecto a ejecutar.
     pub fn handle_left_click(&mut self, x: i32, y: i32, screen_w: i32, screen_h: i32) -> ClickEffect {
         let Some(target) = self.hit_test(x, y, screen_w, screen_h) else {
@@ -1119,7 +1393,7 @@ impl WindowManager {
                 }
             }
             HitTarget::MenuButton => {
-                self.menu_open = !self.menu_open;
+                self.toggle_menu();
                 ClickEffect::Redraw
             }
             HitTarget::WorkspaceButton(ws) => {
@@ -1128,39 +1402,19 @@ impl WindowManager {
             }
             HitTarget::MenuItem(idx) => {
                 let entries = self.menu_entries();
-                let Some((_, action)) = entries.get(idx).cloned() else {
+                let Some(entry) = entries.get(idx).cloned() else {
                     self.menu_open = false;
                     return ClickEffect::Redraw;
                 };
-                match action {
-                    MenuAction::NextPage => {
-                        let total_pages = self.menu_apps.len().div_ceil(MENU_PAGE_SIZE).max(1);
-                        self.menu_page = (self.menu_page + 1) % total_pages;
-                        ClickEffect::Redraw
-                    }
-                    MenuAction::Launch { exec, terminal } => {
-                        self.menu_open = false;
-                        let cmd = if terminal {
-                            format!("alacritty -e sh -c {}", shell_quote(&exec))
-                        } else {
-                            exec
-                        };
-                        ClickEffect::LaunchApp(cmd)
-                    }
-                    MenuAction::MinimizeAll => {
-                        self.menu_open = false;
-                        for win in &mut self.windows {
-                            win.state = WindowState::Minimized;
-                        }
-                        self.focused_window = None;
-                        ClickEffect::Redraw
-                    }
-                    MenuAction::Exit => {
-                        self.menu_open = false;
-                        self.exit_requested = true;
-                        ClickEffect::ExitSession
-                    }
-                }
+                self.execute_menu_action(entry.action)
+            }
+            HitTarget::MenuSubItem(idx) => {
+                let sub = self.menu_subentries();
+                let Some(entry) = sub.get(idx).cloned() else {
+                    self.menu_open = false;
+                    return ClickEffect::Redraw;
+                };
+                self.execute_menu_action(entry.action)
             }
             HitTarget::TaskbarWindow(id) => {
                 if self.focused_window == Some(id) {
@@ -1223,6 +1477,7 @@ impl WindowManager {
 pub enum HitTarget {
     MenuButton,
     MenuItem(usize),
+    MenuSubItem(usize),
     WindowMenuItem(u32, usize),
     WorkspaceButton(usize),
     TaskbarWindow(u32),
@@ -1399,5 +1654,89 @@ mod tests {
         wm.toggle_fullscreen_focused();
         assert_eq!(wm.windows[0].state, WindowState::Fullscreen);
         assert_eq!(wm.drain_configures().len(), 1);
+    }
+
+    #[test]
+    fn menu_categories_and_submenu_launch() {
+        let mut wm = WindowManager::default();
+        wm.menu_apps = vec![
+            DesktopApp {
+                name: String::from("Firefox"),
+                exec: String::from("/usr/bin/firefox"),
+                icon: Some(String::from("firefox")),
+                category: MenuCategory::Internet,
+                terminal: false,
+                working_dir: None,
+            },
+            DesktopApp {
+                name: String::from("Htop"),
+                exec: String::from("htop"),
+                icon: None,
+                category: MenuCategory::System,
+                terminal: true,
+                working_dir: None,
+            },
+        ];
+
+        wm.toggle_menu();
+        assert!(wm.menu_open);
+        assert_eq!(wm.menu_category, None);
+
+        let left = wm.menu_entries();
+        assert_eq!(left[0].label, "Internet");
+        assert!(left[0].has_submenu);
+        assert_eq!(left[1].label, "Sistema");
+        assert!(left[1].has_submenu);
+
+        // Hover sobre la primera categoría ("Internet") abre su submenú
+        let (lx, ly, _, _) = wm.menu_left_rect(768);
+        assert!(wm.handle_pointer_motion(lx + 10, ly + 8, 1024, 768));
+        assert_eq!(wm.menu_category, Some(MenuCategory::Internet));
+
+        let right = wm.menu_subentries();
+        assert_eq!(right.len(), 1);
+        assert_eq!(right[0].label, "Firefox");
+        assert_eq!(right[0].icon, IconKind::Browser);
+
+        let (rx, ry, _, _) = wm.menu_right_rect(768).unwrap();
+        assert_eq!(
+            wm.handle_left_click(rx + 10, ry + 8, 1024, 768),
+            ClickEffect::LaunchApp(String::from("/usr/bin/firefox"))
+        );
+        assert!(!wm.menu_open);
+    }
+
+    #[test]
+    fn menu_scroll_and_working_dir() {
+        let mut wm = WindowManager::default();
+        wm.menu_apps = (0..12)
+            .map(|i| DesktopApp {
+                name: format!("App {i}"),
+                exec: format!("app{i}"),
+                icon: None,
+                category: MenuCategory::Accessories,
+                terminal: false,
+                working_dir: if i == 0 {
+                    Some(String::from("/tmp"))
+                } else {
+                    None
+                },
+            })
+            .collect();
+
+        wm.toggle_menu();
+        wm.menu_category = Some(MenuCategory::Accessories);
+        assert_eq!(wm.menu_page, 0);
+
+        let (rx, ry, _, rh) = wm.menu_right_rect(768).unwrap();
+        assert!(wm.handle_menu_scroll(rx + 10, ry + rh - 10, 768, 15));
+        assert_eq!(wm.menu_page, 1);
+        assert!(wm.handle_menu_scroll(rx + 10, ry + rh - 10, 768, -15));
+        assert_eq!(wm.menu_page, 0);
+
+        assert_eq!(
+            wm.handle_left_click(rx + 10, ry + 8, 1024, 768),
+            ClickEffect::LaunchApp(String::from("__CWD__:/tmp\napp0"))
+        );
     }
 }

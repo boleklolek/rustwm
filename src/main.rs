@@ -125,33 +125,131 @@ fn ensure_xwayland_started(
     Some(xwl.display_env())
 }
 
+fn find_in_path(bin: &str) -> bool {
+    if let Ok(path_env) = env::var("PATH") {
+        for dir in env::split_paths(&path_env) {
+            if dir.join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn configure_app_env(
+    cmd: &mut Command,
+    socket_name: &str,
+    x11_display: Option<&str>,
+    working_dir: Option<&str>,
+) {
+    cmd.env("WAYLAND_DISPLAY", socket_name)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("GDK_BACKEND", "wayland,x11")
+        .env("QT_QPA_PLATFORM", "wayland;xcb")
+        .env("SDL_VIDEODRIVER", "wayland")
+        .env("CLUTTER_BACKEND", "wayland")
+        .env("MOZ_ENABLE_WAYLAND", "1")
+        .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+        .stdin(Stdio::null());
+    if let Some(dir) = working_dir
+        && std::path::Path::new(dir).is_dir()
+    {
+        cmd.current_dir(dir);
+    }
+    if let Some(disp) = x11_display {
+        cmd.env("DISPLAY", disp);
+    } else {
+        cmd.env_remove("DISPLAY");
+    }
+}
+
 fn spawn_wayland_app(cmd: &str, socket_name: &str, x11_display: Option<&str>) {
-    let candidates: &[&str] = match cmd {
-        "terminal" => &["alacritty", "kitty", "gnome-terminal", "xterm"],
-        "browser" => &["firefox", "chromium", "google-chrome-stable"],
-        _ => &[cmd],
+    let (working_dir, cmd) = if let Some(rest) = cmd.strip_prefix("__CWD__:")
+        && let Some((dir, inner_cmd)) = rest.split_once('\n')
+    {
+        (Some(dir), inner_cmd)
+    } else {
+        (None, cmd)
     };
 
-    for bin in candidates {
-        let mut proc_cmd = if candidates.len() == 1 && bin.contains(' ') {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(bin);
-            c
-        } else {
-            Command::new(bin)
-        };
-        proc_cmd
-            .env("WAYLAND_DISPLAY", socket_name)
-            .env("MOZ_ENABLE_WAYLAND", "1")
-            .stdin(Stdio::null());
-        if let Some(disp) = x11_display {
-            proc_cmd.env("DISPLAY", disp);
-        } else {
-            proc_cmd.env_remove("DISPLAY");
+    if let Some(inner) = cmd.strip_prefix("__TERM__:") {
+        let terminals = [
+            "alacritty",
+            "kitty",
+            "foot",
+            "wezterm",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "mate-terminal",
+            "lxterminal",
+            "xterm",
+        ];
+        for term in terminals {
+            if !find_in_path(term) {
+                continue;
+            }
+            let mut proc_cmd = Command::new(term);
+            if term == "gnome-terminal" {
+                proc_cmd.arg("--");
+            } else if term == "wezterm" {
+                proc_cmd.arg("start").arg("--");
+            } else {
+                proc_cmd.arg("-e");
+            }
+            proc_cmd.arg("sh").arg("-c").arg(inner);
+            configure_app_env(&mut proc_cmd, socket_name, x11_display, working_dir);
+            match proc_cmd.spawn() {
+                Ok(_) => return,
+                Err(e) => eprintln!("[!] Error lanzando terminal {term} para `{inner}`: {e}"),
+            }
         }
-        if proc_cmd.spawn().is_ok() {
-            return;
+        eprintln!("[!] No se encontró un emulador de terminal para `{inner}`");
+        return;
+    }
+
+    let candidates: &[&str] = match cmd {
+        "terminal" => &[
+            "alacritty",
+            "kitty",
+            "foot",
+            "wezterm",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "xterm",
+        ],
+        "browser" => &[
+            "firefox",
+            "chromium",
+            "google-chrome-stable",
+            "brave",
+            "epiphany",
+        ],
+        _ => &[],
+    };
+
+    if !candidates.is_empty() {
+        for bin in candidates {
+            if !find_in_path(bin) {
+                continue;
+            }
+            let mut proc_cmd = Command::new(bin);
+            configure_app_env(&mut proc_cmd, socket_name, x11_display, working_dir);
+            match proc_cmd.spawn() {
+                Ok(_) => return,
+                Err(e) => eprintln!("[!] Error lanzando `{bin}`: {e}"),
+            }
         }
+        eprintln!("[!] No se pudo lanzar ninguno de: {candidates:?}");
+        return;
+    }
+
+    let mut proc_cmd = Command::new("sh");
+    proc_cmd.arg("-c").arg(cmd);
+    configure_app_env(&mut proc_cmd, socket_name, x11_display, working_dir);
+    if let Err(e) = proc_cmd.spawn() {
+        eprintln!("[!] Error lanzando `{cmd}`: {e}");
     }
 }
 
@@ -802,6 +900,14 @@ fn main() -> io::Result<()> {
                         InputAction::PointerMove { dx, dy } => {
                             cursor_x = (cursor_x + dx).clamp(0, fb_w as i32 - 1);
                             cursor_y = (cursor_y + dy).clamp(0, fb_h as i32 - 1);
+                            if wm.handle_pointer_motion(
+                                cursor_x,
+                                cursor_y,
+                                fb_w as i32,
+                                fb_h as i32,
+                            ) {
+                                add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                            }
 
                             if let Some(ref mut drag) = dragging {
                                 if let Some(rect) = apply_drag_motion(
@@ -1037,7 +1143,11 @@ fn main() -> io::Result<()> {
                             }
                         }
                         InputAction::PointerAxis { horizontal, value } => {
-                            if let Some(HitTarget::ClientArea { id, .. }) =
+                            if !horizontal
+                                && wm.handle_menu_scroll(cursor_x, cursor_y, fb_h as i32, value)
+                            {
+                                add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                            } else if let Some(HitTarget::ClientArea { id, .. }) =
                                 wm.hit_test(cursor_x, cursor_y, fb_w as i32, fb_h as i32)
                                 && let Some(win) = wm.windows.iter().find(|w| w.id == id)
                                 && let (Some(stream), Some(client)) =
@@ -1082,7 +1192,7 @@ fn main() -> io::Result<()> {
                                 }
                                 57 if pressed && alt_down && !wm.session_locked => {
                                     // Alt+Space abre/cierra el menú Inicio
-                                    wm.menu_open = !wm.menu_open;
+                                    wm.toggle_menu();
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
                                 105 if pressed && alt_down && !wm.session_locked => {
