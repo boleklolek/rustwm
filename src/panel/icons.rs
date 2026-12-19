@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::backend::ppm::Framebuffer;
 use crate::panel::desktop_entries::MenuCategory;
 use crate::panel::png::load_png_14x14;
+use crate::panel::svg::load_svg_14x14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
@@ -311,21 +312,56 @@ pub fn draw_icon_14x14(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind) {
 
 type IconBitmap = [u32; 14 * 14];
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<IconBitmap>>>> = OnceLock::new();
+static ICON_INDEX: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
 
-fn resolve_png_icon_path(icon_name: &str) -> Option<PathBuf> {
-    let trimmed = icon_name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let p = Path::new(trimmed);
-    if p.is_absolute() {
-        if trimmed.ends_with(".png") && p.is_file() {
-            return Some(p.to_path_buf());
+fn is_supported_icon_file(path: &Path) -> bool {
+    path.is_file()
+        && matches!(
+            path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("png" | "svg")
+        )
+}
+
+fn index_dir(index: &mut HashMap<String, PathBuf>, dir: &Path, wanted_ext: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_match = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(wanted_ext));
+        if is_match && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            index.entry(stem.to_string()).or_insert(path);
         }
-        return None;
+    }
+}
+
+fn index_theme(index: &mut HashMap<String, PathBuf>, base: &Path, theme: &str) {
+    let theme_dir = base.join(theme);
+    if !theme_dir.is_dir() {
+        return;
     }
 
-    let base_name = trimmed.strip_suffix(".png").unwrap_or(trimmed);
+    const PNG_SIZES: [&str; 7] = [
+        "16x16", "22x22", "24x24", "32x32", "48x48", "64x64", "128x128",
+    ];
+    for size in PNG_SIZES {
+        index_dir(index, &theme_dir.join(size).join("apps"), "png");
+    }
+
+    const SVG_DIRS: [&str; 13] = [
+        "scalable", "16", "22", "24", "32", "48", "64", "16x16", "22x22", "24x24", "32x32",
+        "48x48", "64x64",
+    ];
+    for dir in SVG_DIRS {
+        index_dir(index, &theme_dir.join(dir).join("apps"), "svg");
+    }
+}
+
+fn build_icon_index() -> HashMap<String, PathBuf> {
+    let mut index = HashMap::new();
     let mut base_dirs = Vec::new();
     if let Ok(data_home) = env::var("XDG_DATA_HOME")
         && !data_home.is_empty()
@@ -338,31 +374,74 @@ fn resolve_png_icon_path(icon_name: &str) -> Option<PathBuf> {
     }
     base_dirs.push(PathBuf::from("/usr/share/icons"));
 
-    let sizes = ["16x16", "22x22", "24x24", "32x32", "48x48", "64x64", "128x128"];
+    // 1) hicolor (PNG y SVG)
     for base in &base_dirs {
-        for size in sizes {
-            let candidate = base
-                .join("hicolor")
-                .join(size)
-                .join("apps")
-                .join(format!("{base_name}.png"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+        index_theme(&mut index, base, "hicolor");
+    }
+
+    // 2) Rutas directas en pixmaps / icons (PNG y SVG)
+    for ext in ["png", "svg"] {
+        index_dir(&mut index, Path::new("/usr/share/pixmaps"), ext);
+        index_dir(&mut index, Path::new("/usr/share/icons"), ext);
+    }
+
+    // 3) Temas de iconos instalados en el sistema
+    const THEMES: [&str; 8] = [
+        "Papirus",
+        "Papirus-Dark",
+        "breeze",
+        "Adwaita",
+        "Qogir",
+        "Qogir-Ubuntu",
+        "Pop",
+        "HighContrast",
+    ];
+    for base in &base_dirs {
+        for theme in THEMES {
+            index_theme(&mut index, base, theme);
         }
     }
 
-    let pixmap = PathBuf::from(format!("/usr/share/pixmaps/{base_name}.png"));
-    if pixmap.is_file() {
-        return Some(pixmap);
+    index
+}
+
+/// Pre-construye el índice de iconos del sistema para evitar latencia al abrir el menú.
+pub fn prewarm_icon_index() {
+    let _ = ICON_INDEX.get_or_init(build_icon_index);
+}
+
+fn resolve_icon_path(icon_name: &str) -> Option<PathBuf> {
+    let trimmed = icon_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        if is_supported_icon_file(p) {
+            return Some(p.to_path_buf());
+        }
+        return None;
     }
 
-    let direct_icon = PathBuf::from(format!("/usr/share/icons/{base_name}.png"));
-    if direct_icon.is_file() {
-        return Some(direct_icon);
-    }
+    let base_name = trimmed
+        .strip_suffix(".png")
+        .or_else(|| trimmed.strip_suffix(".svg"))
+        .unwrap_or(trimmed);
 
-    None
+    ICON_INDEX.get_or_init(build_icon_index).get(base_name).cloned()
+}
+
+fn load_icon_14x14(path: &Path) -> Option<IconBitmap> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => load_png_14x14(path),
+        Some("svg") => load_svg_14x14(path),
+        _ => None,
+    }
 }
 
 fn load_cached_icon(icon_name: &str) -> Option<IconBitmap> {
@@ -373,7 +452,7 @@ fn load_cached_icon(icon_name: &str) -> Option<IconBitmap> {
         return *cached;
     }
 
-    let loaded = resolve_png_icon_path(icon_name).and_then(|p| load_png_14x14(&p));
+    let loaded = resolve_icon_path(icon_name).and_then(|p| load_icon_14x14(&p));
     if let Ok(mut guard) = cache.lock() {
         guard.insert(icon_name.to_string(), loaded);
     }
@@ -401,7 +480,7 @@ fn blend_pixel(fb: &mut Framebuffer, x: i32, y: i32, src: u32) {
     fb.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
 }
 
-/// Dibuja un icono real PNG del sistema (14x14) si existe, o usa el pixel-art de respaldo.
+/// Dibuja un icono real PNG o SVG del sistema (14x14) si existe, o usa el pixel-art de respaldo.
 pub fn draw_app_icon_14x14(
     fb: &mut Framebuffer,
     x: i32,
@@ -420,4 +499,19 @@ pub fn draw_app_icon_14x14(
         return;
     }
     draw_icon_14x14(fb, x, y, fallback);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_and_render_system_svg_icons_if_present() {
+        for name in ["Alacritty", "org.kde.dolphin"] {
+            if let Some(path) = resolve_icon_path(name) {
+                let bmp = load_icon_14x14(&path).expect("icon should decode to 14x14");
+                assert!(bmp.iter().any(|&p| (p >> 24) > 0));
+            }
+        }
+    }
 }

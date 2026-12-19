@@ -5,17 +5,18 @@
 //! (reglas de ventanas, atajos, layouts) sin acoplarse al protocolo wire.
 
 pub mod layout;
+pub mod menu;
 
-use crate::panel::desktop_entries::{DesktopApp, MenuCategory, load_desktop_apps};
-use crate::panel::icons::IconKind;
+use crate::panel::desktop_entries::{DesktopApp, MenuCategory};
 use crate::script_bridge::WmEvent;
 pub use layout::WORKSPACE_COUNT;
 use layout::{
-    BORDER_WIDTH, CLOCK_MIN_W, MENU_H, MENU_W, MENU_X, START_BTN_W, START_BTN_X, SYS_MON_W,
-    TASKBAR_BTN_H, TASKBAR_BTN_Y_OFF, TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W,
-    TITLEBAR_HEIGHT, WIN_BTN_SIZE, WS_BTN_GAP, WS_BTN_W, maximized_window_rect,
-    taskbar_items_start_x, titlebar_buttons_x, workspace_switcher_width, workspace_switcher_x,
+    BORDER_WIDTH, CLOCK_MIN_W, START_BTN_W, START_BTN_X, SYS_MON_W, TASKBAR_BTN_H,
+    TASKBAR_BTN_Y_OFF, TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W, TITLEBAR_HEIGHT,
+    WIN_BTN_SIZE, WS_BTN_GAP, WS_BTN_W, maximized_window_rect_for, taskbar_items_start_x,
+    titlebar_buttons_x, workspace_switcher_width, workspace_switcher_x,
 };
+pub use menu::{MENU_ITEM_H, MENU_SEARCH_H, MenuEntry, MenuHover};
 
 pub const RESIZE_TOP: u8 = 1;
 pub const RESIZE_BOTTOM: u8 = 2;
@@ -92,6 +93,22 @@ pub struct Window {
     pub max_width: u32,
     pub max_height: u32,
     pub x11_window: Option<u32>,
+    pub client_side_decoration: bool,
+}
+
+impl Window {
+    /// Indica si la ventana usa decoraciones del servidor (SSD) en su estado actual.
+    pub fn has_ssd(&self) -> bool {
+        !self.client_side_decoration && self.state != WindowState::Fullscreen
+    }
+
+    pub fn border_width(&self) -> i32 {
+        if self.has_ssd() { BORDER_WIDTH } else { 0 }
+    }
+
+    pub fn titlebar_height(&self) -> i32 {
+        if self.has_ssd() { TITLEBAR_HEIGHT } else { 0 }
+    }
 }
 
 /// Acciones de alto nivel sobre el WM (invocables por UI o scripts `rustrix`).
@@ -131,40 +148,6 @@ pub enum ClickEffect {
     LaunchApp(String),
 }
 
-pub const MENU_PAGE_SIZE: usize = 10;
-pub const MENU_ITEM_H: i32 = 22;
-pub const MENU_LEFT_W: i32 = 176;
-pub const MENU_RIGHT_W: i32 = 230;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuHover {
-    Left(usize),
-    Right(usize),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MenuEntry {
-    pub label: String,
-    pub icon: IconKind,
-    pub icon_name: Option<String>,
-    pub has_submenu: bool,
-    pub active: bool,
-    pub action: MenuAction,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MenuAction {
-    SelectCategory(MenuCategory),
-    Launch {
-        exec: String,
-        terminal: bool,
-        working_dir: Option<String>,
-    },
-    MinimizeAll,
-    NextPage,
-    Exit,
-}
-
 /// Gestor de ventanas apiladas (orden bottom-to-top en `windows`).
 #[derive(Debug)]
 pub struct WindowManager {
@@ -176,6 +159,8 @@ pub struct WindowManager {
     pub menu_category: Option<MenuCategory>,
     pub menu_page: usize,
     pub menu_hover: Option<MenuHover>,
+    pub menu_search: String,
+    pub settings_open: bool,
     pub window_menu: Option<(u32, i32, i32)>,
     pub pending_events: Vec<WmEvent>,
     pub pending_spawns: Vec<String>,
@@ -205,6 +190,8 @@ impl Default for WindowManager {
             menu_category: None,
             menu_page: 0,
             menu_hover: None,
+            menu_search: String::new(),
+            settings_open: false,
             window_menu: None,
             pending_events: Vec::new(),
             pending_spawns: Vec::new(),
@@ -226,260 +213,12 @@ impl Default for WindowManager {
 }
 
 impl WindowManager {
-    pub fn load_menu_apps(&mut self) {
-        self.menu_apps = load_desktop_apps();
-        self.menu_category = None;
-        self.menu_page = 0;
-        self.menu_hover = None;
-    }
-
-    pub fn toggle_menu(&mut self) {
-        self.menu_open = !self.menu_open;
-        if self.menu_open {
-            self.menu_category = None;
-            self.menu_page = 0;
-            self.menu_hover = None;
-        }
-    }
-
-    fn apps_in_category(&self, cat: MenuCategory) -> Vec<&DesktopApp> {
-        self.menu_apps
-            .iter()
-            .filter(|app| app.category == cat)
-            .collect()
-    }
-
-    pub fn menu_entries(&self) -> Vec<MenuEntry> {
-        if self.menu_apps.is_empty() {
-            return vec![
-                MenuEntry {
-                    label: String::from("Terminal"),
-                    icon: IconKind::Terminal,
-                    icon_name: None,
-                    has_submenu: false,
-                    active: false,
-                    action: MenuAction::Launch {
-                        exec: String::from("terminal"),
-                        terminal: false,
-                        working_dir: None,
-                    },
-                },
-                MenuEntry {
-                    label: String::from("Navegador"),
-                    icon: IconKind::Browser,
-                    icon_name: None,
-                    has_submenu: false,
-                    active: false,
-                    action: MenuAction::Launch {
-                        exec: String::from("browser"),
-                        terminal: false,
-                        working_dir: None,
-                    },
-                },
-                MenuEntry {
-                    label: String::from("Minimizar"),
-                    icon: IconKind::Minimize,
-                    icon_name: None,
-                    has_submenu: false,
-                    active: false,
-                    action: MenuAction::MinimizeAll,
-                },
-                MenuEntry {
-                    label: String::from("Cerrar"),
-                    icon: IconKind::Exit,
-                    icon_name: None,
-                    has_submenu: false,
-                    active: false,
-                    action: MenuAction::Exit,
-                },
-            ];
-        }
-
-        let mut out = Vec::new();
-        for cat in MenuCategory::ALL {
-            if self.menu_apps.iter().any(|app| app.category == cat) {
-                out.push(MenuEntry {
-                    label: String::from(cat.label()),
-                    icon: IconKind::from_category(cat),
-                    icon_name: None,
-                    has_submenu: true,
-                    active: self.menu_category == Some(cat),
-                    action: MenuAction::SelectCategory(cat),
-                });
-            }
-        }
-        out.push(MenuEntry {
-            label: String::from("Terminal"),
-            icon: IconKind::Terminal,
-            icon_name: None,
-            has_submenu: false,
-            active: false,
-            action: MenuAction::Launch {
-                exec: String::from("terminal"),
-                terminal: false,
-                working_dir: None,
-            },
-        });
-        out.push(MenuEntry {
-            label: String::from("Minimizar"),
-            icon: IconKind::Minimize,
-            icon_name: None,
-            has_submenu: false,
-            active: false,
-            action: MenuAction::MinimizeAll,
-        });
-        out.push(MenuEntry {
-            label: String::from("Salir"),
-            icon: IconKind::Exit,
-            icon_name: None,
-            has_submenu: false,
-            active: false,
-            action: MenuAction::Exit,
-        });
-        out
-    }
-
-    pub fn menu_subentries(&self) -> Vec<MenuEntry> {
-        let Some(cat) = self.menu_category else {
-            return Vec::new();
-        };
-        let cat_apps = self.apps_in_category(cat);
-        if cat_apps.is_empty() {
-            return Vec::new();
-        }
-        let total_pages = cat_apps.len().div_ceil(MENU_PAGE_SIZE).max(1);
-        let page = self.menu_page % total_pages;
-        let start = page * MENU_PAGE_SIZE;
-        let end = (start + MENU_PAGE_SIZE).min(cat_apps.len());
-        let mut out: Vec<MenuEntry> = cat_apps[start..end]
-            .iter()
-            .map(|app| MenuEntry {
-                label: app.name.chars().take(28).collect(),
-                icon: IconKind::for_app(&app.name, app.icon.as_deref(), app.category),
-                icon_name: app.icon.clone(),
-                has_submenu: false,
-                active: false,
-                action: MenuAction::Launch {
-                    exec: app.exec.clone(),
-                    terminal: app.terminal,
-                    working_dir: app.working_dir.clone(),
-                },
-            })
-            .collect();
-        if total_pages > 1 {
-            out.push(MenuEntry {
-                label: format!("Pag {}/{} >", page + 1, total_pages),
-                icon: IconKind::NextPage,
-                icon_name: None,
-                has_submenu: false,
-                active: false,
-                action: MenuAction::NextPage,
-            });
-        }
-        out
-    }
-
-    pub fn menu_left_rect(&self, fb_h: i32) -> (i32, i32, i32, i32) {
-        if self.menu_apps.is_empty() {
-            return (MENU_X, fb_h - TASKBAR_HEIGHT - MENU_H, MENU_W, MENU_H);
-        }
-        let count = self.menu_entries().len() as i32;
-        let h = (count * MENU_ITEM_H + 8).max(48);
-        (MENU_X, (fb_h - TASKBAR_HEIGHT - h).max(0), MENU_LEFT_W, h)
-    }
-
-    pub fn menu_right_rect(&self, fb_h: i32) -> Option<(i32, i32, i32, i32)> {
-        let sub = self.menu_subentries();
-        if sub.is_empty() {
-            return None;
-        }
-        let (lx, _ly, lw, _lh) = self.menu_left_rect(fb_h);
-        let count = sub.len() as i32;
-        let h = (count * MENU_ITEM_H + 8).max(48);
-        let rx = lx + lw;
-        let ry = (fb_h - TASKBAR_HEIGHT - h).max(0);
-        Some((rx, ry, MENU_RIGHT_W, h))
-    }
-
-    pub fn menu_rect(&self, fb_h: i32) -> (i32, i32, i32, i32) {
-        let (lx, ly, lw, lh) = self.menu_left_rect(fb_h);
-        if let Some((rx, ry, rw, rh)) = self.menu_right_rect(fb_h) {
-            let top = ly.min(ry);
-            let bottom = (ly + lh).max(ry + rh);
-            let right = rx + rw;
-            (lx, top, right - lx, bottom - top)
-        } else {
-            (lx, ly, lw, lh)
-        }
-    }
-
-    pub fn handle_pointer_motion(&mut self, x: i32, y: i32, _screen_w: i32, screen_h: i32) -> bool {
-        if !self.menu_open {
-            return false;
-        }
-        let prev_hover = self.menu_hover;
-        let prev_cat = self.menu_category;
-
-        let (lx, ly, lw, lh) = self.menu_left_rect(screen_h);
-        if x >= lx && x < lx + lw && y >= ly && y < ly + lh {
-            let row_h = if self.menu_apps.is_empty() { 24 } else { MENU_ITEM_H };
-            let entries = self.menu_entries();
-            if !entries.is_empty() {
-                let idx = ((y - ly - 4).max(0) / row_h).min(entries.len() as i32 - 1) as usize;
-                self.menu_hover = Some(MenuHover::Left(idx));
-                if let Some(entry) = entries.get(idx)
-                    && let MenuAction::SelectCategory(cat) = entry.action
-                    && self.menu_category != Some(cat)
-                {
-                    self.menu_category = Some(cat);
-                    self.menu_page = 0;
-                }
-            }
-        } else if let Some((rx, ry, rw, rh)) = self.menu_right_rect(screen_h)
-            && x >= rx
-            && x < rx + rw
-            && y >= ry
-            && y < ry + rh
-        {
-            let sub = self.menu_subentries();
-            if !sub.is_empty() {
-                let idx = ((y - ry - 4).max(0) / MENU_ITEM_H).min(sub.len() as i32 - 1) as usize;
-                self.menu_hover = Some(MenuHover::Right(idx));
-            }
-        } else {
-            self.menu_hover = None;
-        }
-
-        self.menu_hover != prev_hover || self.menu_category != prev_cat
-    }
-
-    pub fn handle_menu_scroll(&mut self, x: i32, y: i32, screen_h: i32, value: i32) -> bool {
-        if !self.menu_open || value == 0 {
-            return false;
-        }
-        let Some(cat) = self.menu_category else {
-            return false;
-        };
-        let in_right = self
-            .menu_right_rect(screen_h)
-            .is_some_and(|(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh);
-        let (lx, ly, lw, lh) = self.menu_left_rect(screen_h);
-        let in_left = x >= lx && x < lx + lw && y >= ly && y < ly + lh;
-        if !in_right && !in_left {
-            return false;
-        }
-
-        let count = self.apps_in_category(cat).len();
-        let total_pages = count.div_ceil(MENU_PAGE_SIZE).max(1);
-        if total_pages <= 1 {
-            return false;
-        }
-        if value > 0 {
-            self.menu_page = (self.menu_page + 1) % total_pages;
-        } else {
-            self.menu_page = (self.menu_page + total_pages - 1) % total_pages;
-        }
-        true
+    pub fn settings_rect(&self, fb_h: i32) -> (i32, i32, i32, i32) {
+        let w = 360.min(self.screen_w.max(240));
+        let h = 250.min((fb_h - TASKBAR_HEIGHT - 16).max(160));
+        let x = ((self.screen_w - w) / 2).max(4);
+        let y = ((fb_h - TASKBAR_HEIGHT - h) / 2).max(4);
+        (x, y, w, h)
     }
 
     pub fn focused_window_ref(&self) -> Option<&Window> {
@@ -616,6 +355,7 @@ impl WindowManager {
             max_width: 0,
             max_height: 0,
             x11_window: Some(xwin),
+            client_side_decoration: false,
         };
         self.windows.push(window);
         self.focused_window = Some(id);
@@ -655,17 +395,18 @@ impl WindowManager {
         let Some(fid) = self.focused_window else {
             return;
         };
-        let Some((cx, cy)) = self
-            .windows
-            .iter()
-            .find(|w| w.id == fid)
-            .map(|w| (w.x + w.width as i32 / 2, w.y + w.height as i32 / 2))
-        else {
-            return;
+        let (cx, cy, has_ssd) = match self.windows.iter().find(|w| w.id == fid) {
+            Some(w) => (
+                w.x + w.width as i32 / 2,
+                w.y + w.height as i32 / 2,
+                !w.client_side_decoration,
+            ),
+            None => return,
         };
         let (ox, oy, ow, oh) = self.output_logical_rect_at(cx, cy);
-        let (mx, my, mw, mh) = maximized_window_rect(ow, oh);
-        let half_w = ((mw - BORDER_WIDTH * 2) / 2).max(160);
+        let (mx, my, mw, mh) = maximized_window_rect_for(ow, oh, has_ssd);
+        let bw = if has_ssd { BORDER_WIDTH } else { 0 };
+        let half_w = ((mw - bw * 2) / 2).max(160);
         let target_x = match side {
             SnapSide::Left => ox + mx,
             SnapSide::Right => ox + mx + mw - half_w,
@@ -753,6 +494,7 @@ impl WindowManager {
             max_width: 0,
             max_height: 0,
             x11_window: None,
+            client_side_decoration: false,
         };
 
         self.windows.push(window);
@@ -913,7 +655,8 @@ impl WindowManager {
                     (ow, oh, false, true)
                 }
                 WindowState::Maximized => {
-                    let (mx, my, w, h) = maximized_window_rect(ow, oh);
+                    let (mx, my, w, h) =
+                        maximized_window_rect_for(ow, oh, !win.client_side_decoration);
                     win.x = ox + mx;
                     win.y = oy + my;
                     (w, h, true, false)
@@ -978,6 +721,29 @@ impl WindowManager {
         }
     }
 
+    /// Configura si una ventana `xdg_toplevel` usa decoraciones del cliente (CSD).
+    pub fn set_client_side_decoration_by_toplevel(
+        &mut self,
+        client_id: u64,
+        toplevel_id: u32,
+        csd: bool,
+    ) {
+        let Some(pos) = self
+            .windows
+            .iter()
+            .position(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+        else {
+            return;
+        };
+        if self.windows[pos].client_side_decoration == csd {
+            return;
+        }
+        self.windows[pos].client_side_decoration = csd;
+        if self.windows[pos].state == WindowState::Maximized {
+            self.set_state_by_toplevel(client_id, toplevel_id, WindowState::Maximized);
+        }
+    }
+
     pub fn open_window_menu_by_toplevel(
         &mut self,
         client_id: u64,
@@ -990,8 +756,8 @@ impl WindowManager {
             .iter()
             .find(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
         {
-            let sx = (win.x + BORDER_WIDTH + rel_x).clamp(0, (self.screen_w - 110).max(0));
-            let sy = (win.y + BORDER_WIDTH + TITLEBAR_HEIGHT + rel_y)
+            let sx = (win.x + win.border_width() + rel_x).clamp(0, (self.screen_w - 110).max(0));
+            let sy = (win.y + win.border_width() + win.titlebar_height() + rel_y)
                 .clamp(0, (self.screen_h - TASKBAR_HEIGHT - 72).max(0));
             self.window_menu = Some((win.id, sx, sy));
         }
@@ -1149,14 +915,17 @@ impl WindowManager {
                 && y >= ry
                 && y < ry + rh
             {
-                let max_idx = self.menu_subentries().len().saturating_sub(1);
+                let max_idx = self.menu_right_count().saturating_sub(1);
                 let idx = ((y - ry - 4).max(0) / MENU_ITEM_H).min(max_idx as i32) as usize;
                 return Some(HitTarget::MenuSubItem(idx));
             }
             let (mx, menu_y, mw, mh) = self.menu_left_rect(screen_h);
             if x >= mx && x < mx + mw && y >= menu_y && y < menu_y + mh {
+                if !self.menu_apps.is_empty() && y >= menu_y + mh - MENU_SEARCH_H - 4 {
+                    return Some(HitTarget::MenuSearch);
+                }
                 let row_h = if self.menu_apps.is_empty() { 24 } else { MENU_ITEM_H };
-                let max_idx = self.menu_entries().len().saturating_sub(1);
+                let max_idx = self.menu_left_count().saturating_sub(1);
                 let idx = ((y - menu_y - 4).max(0) / row_h).min(max_idx as i32) as usize;
                 return Some(HitTarget::MenuItem(idx));
             }
@@ -1217,16 +986,29 @@ impl WindowManager {
             if win.workspace != self.active_workspace || win.state == WindowState::Minimized {
                 continue;
             }
-            let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-                maximized_window_rect(screen_w, screen_h)
+            let has_ssd = win.has_ssd();
+            let bw = win.border_width();
+            let th = win.titlebar_height();
+            let (wx, wy, cw, ch) = if win.state == WindowState::Fullscreen {
+                (0, 0, screen_w, screen_h)
+            } else if win.state == WindowState::Maximized {
+                maximized_window_rect_for(screen_w, screen_h, has_ssd)
             } else {
                 (win.x, win.y, win.width as i32, win.height as i32)
             };
 
-            let fw = cw + BORDER_WIDTH * 2;
-            let fh = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
+            let fw = cw + bw * 2;
+            let fh = ch + th + bw * 2;
             if x < wx || x >= wx + fw || y < wy || y >= wy + fh {
                 continue;
+            }
+
+            if !has_ssd {
+                return Some(HitTarget::ClientArea {
+                    id: win.id,
+                    surface_x: x - wx,
+                    surface_y: y - wy,
+                });
             }
 
             // Detección de bordes/esquinas para redimensionar ventanas normales
@@ -1238,7 +1020,7 @@ impl WindowManager {
                 } else if x >= wx + fw - GRAB {
                     edges |= RESIZE_RIGHT;
                 }
-                if y < wy + BORDER_WIDTH {
+                if y < wy + bw {
                     edges |= RESIZE_TOP;
                 } else if y >= wy + fh - GRAB {
                     edges |= RESIZE_BOTTOM;
@@ -1248,9 +1030,9 @@ impl WindowManager {
                 }
             }
 
-            let tb_x = wx + BORDER_WIDTH;
-            let tb_y = wy + BORDER_WIDTH;
-            if y >= tb_y && y < tb_y + TITLEBAR_HEIGHT {
+            let tb_x = wx + bw;
+            let tb_y = wy + bw;
+            if y >= tb_y && y < tb_y + th {
                 let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
 
                 if y >= btn_y && y < btn_y + WIN_BTN_SIZE {
@@ -1267,8 +1049,8 @@ impl WindowManager {
                 return Some(HitTarget::Titlebar(win.id));
             }
 
-            let client_x = wx + BORDER_WIDTH;
-            let client_y = wy + BORDER_WIDTH + TITLEBAR_HEIGHT;
+            let client_x = wx + bw;
+            let client_y = wy + bw + th;
             return Some(HitTarget::ClientArea {
                 id: win.id,
                 surface_x: x - client_x,
@@ -1277,62 +1059,6 @@ impl WindowManager {
         }
 
         None
-    }
-
-    fn execute_menu_action(&mut self, action: MenuAction) -> ClickEffect {
-        match action {
-            MenuAction::SelectCategory(cat) => {
-                if self.menu_category == Some(cat) {
-                    self.menu_category = None;
-                } else {
-                    self.menu_category = Some(cat);
-                }
-                self.menu_page = 0;
-                ClickEffect::Redraw
-            }
-            MenuAction::NextPage => {
-                if let Some(cat) = self.menu_category {
-                    let count = self.apps_in_category(cat).len();
-                    let total_pages = count.div_ceil(MENU_PAGE_SIZE).max(1);
-                    self.menu_page = (self.menu_page + 1) % total_pages;
-                }
-                ClickEffect::Redraw
-            }
-            MenuAction::Launch {
-                exec,
-                terminal,
-                working_dir,
-            } => {
-                self.menu_open = false;
-                self.menu_hover = None;
-                let base = if terminal {
-                    format!("__TERM__:{exec}")
-                } else {
-                    exec
-                };
-                let cmd = if let Some(dir) = working_dir {
-                    format!("__CWD__:{dir}\n{base}")
-                } else {
-                    base
-                };
-                ClickEffect::LaunchApp(cmd)
-            }
-            MenuAction::MinimizeAll => {
-                self.menu_open = false;
-                self.menu_hover = None;
-                for win in &mut self.windows {
-                    win.state = WindowState::Minimized;
-                }
-                self.focused_window = None;
-                ClickEffect::Redraw
-            }
-            MenuAction::Exit => {
-                self.menu_open = false;
-                self.menu_hover = None;
-                self.exit_requested = true;
-                ClickEffect::ExitSession
-            }
-        }
     }
 
     /// Procesa un clic izquierdo en `(x, y)` y devuelve el efecto a ejecutar.
@@ -1396,6 +1122,7 @@ impl WindowManager {
                 self.toggle_menu();
                 ClickEffect::Redraw
             }
+            HitTarget::MenuSearch => ClickEffect::Redraw,
             HitTarget::WorkspaceButton(ws) => {
                 self.switch_workspace(ws);
                 ClickEffect::Redraw
@@ -1476,6 +1203,7 @@ impl WindowManager {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitTarget {
     MenuButton,
+    MenuSearch,
     MenuItem(usize),
     MenuSubItem(usize),
     WindowMenuItem(u32, usize),
@@ -1492,6 +1220,7 @@ pub enum HitTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panel::icons::IconKind;
 
     #[test]
     fn stacking_focus_and_minimize() {
@@ -1738,5 +1467,61 @@ mod tests {
             wm.handle_left_click(rx + 10, ry + 8, 1024, 768),
             ClickEffect::LaunchApp(String::from("__CWD__:/tmp\napp0"))
         );
+    }
+
+    #[test]
+    fn menu_search_filters_and_launches_with_enter() {
+        let mut wm = WindowManager::default();
+        wm.menu_apps = vec![
+            DesktopApp {
+                name: String::from("Firefox"),
+                exec: String::from("firefox"),
+                icon: None,
+                category: MenuCategory::Internet,
+                terminal: false,
+                working_dir: None,
+            },
+            DesktopApp {
+                name: String::from("Thunderbird"),
+                exec: String::from("thunderbird"),
+                icon: None,
+                category: MenuCategory::Internet,
+                terminal: false,
+                working_dir: None,
+            },
+            DesktopApp {
+                name: String::from("Calibre"),
+                exec: String::from("calibre"),
+                icon: None,
+                category: MenuCategory::Office,
+                terminal: false,
+                working_dir: None,
+            },
+        ];
+
+        wm.toggle_menu();
+        // Escribir "th" (keycodes: t=20, h=35)
+        assert_eq!(wm.handle_menu_key(20, false), ClickEffect::Redraw);
+        assert_eq!(wm.handle_menu_key(35, false), ClickEffect::Redraw);
+        assert_eq!(wm.menu_search, "th");
+        assert!(wm.menu_right_rect(768).is_none());
+
+        let entries = wm.menu_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "Thunderbird");
+
+        // Backspace (14) + "cal" -> Calibre; Enter (28) lo lanza y limpia búsqueda
+        assert_eq!(wm.handle_menu_key(14, false), ClickEffect::Redraw);
+        assert_eq!(wm.handle_menu_key(14, false), ClickEffect::Redraw);
+        assert_eq!(wm.menu_search, "");
+        assert_eq!(wm.handle_menu_key(46, false), ClickEffect::Redraw); // c
+        assert_eq!(wm.handle_menu_key(30, false), ClickEffect::Redraw); // a
+        assert_eq!(wm.handle_menu_key(38, false), ClickEffect::Redraw); // l
+        assert_eq!(
+            wm.handle_menu_key(28, false),
+            ClickEffect::LaunchApp(String::from("calibre"))
+        );
+        assert!(!wm.menu_open);
+        assert!(wm.menu_search.is_empty());
     }
 }

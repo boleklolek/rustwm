@@ -67,9 +67,23 @@ impl Surface {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Subsurface {
+    pub subsurface_id: u32,
+    pub surface_id: u32,
+    pub parent_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub pending_x: i32,
+    pub pending_y: i32,
+    pub sync: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct SurfaceStore {
     pub surfaces: HashMap<u32, Surface>,
+    pub subsurfaces: HashMap<u32, Subsurface>,
+    pub subsurface_order: Vec<u32>,
 }
 
 impl SurfaceStore {
@@ -79,6 +93,104 @@ impl SurfaceStore {
 
     pub fn destroy_surface(&mut self, surface_id: u32) {
         self.surfaces.remove(&surface_id);
+        let dead: Vec<u32> = self
+            .subsurfaces
+            .values()
+            .filter(|s| s.surface_id == surface_id || s.parent_id == surface_id)
+            .map(|s| s.subsurface_id)
+            .collect();
+        for id in dead {
+            self.destroy_subsurface(id);
+        }
+    }
+
+    pub fn create_subsurface(&mut self, subsurface_id: u32, surface_id: u32, parent_id: u32) {
+        self.subsurfaces.insert(
+            subsurface_id,
+            Subsurface {
+                subsurface_id,
+                surface_id,
+                parent_id,
+                x: 0,
+                y: 0,
+                pending_x: 0,
+                pending_y: 0,
+                sync: true,
+            },
+        );
+        self.subsurface_order.retain(|&id| id != subsurface_id);
+        self.subsurface_order.push(subsurface_id);
+    }
+
+    pub fn destroy_subsurface(&mut self, subsurface_id: u32) {
+        self.subsurfaces.remove(&subsurface_id);
+        self.subsurface_order.retain(|&id| id != subsurface_id);
+    }
+
+    pub fn set_subsurface_position(&mut self, subsurface_id: u32, x: i32, y: i32) {
+        if let Some(sub) = self.subsurfaces.get_mut(&subsurface_id) {
+            sub.pending_x = x;
+            sub.pending_y = y;
+            if !sub.sync {
+                sub.x = x;
+                sub.y = y;
+            }
+        }
+    }
+
+    pub fn set_subsurface_sync(&mut self, subsurface_id: u32, sync: bool) {
+        if let Some(sub) = self.subsurfaces.get_mut(&subsurface_id) {
+            sub.sync = sync;
+            if !sync {
+                sub.x = sub.pending_x;
+                sub.y = sub.pending_y;
+            }
+        }
+    }
+
+    pub fn place_subsurface(&mut self, subsurface_id: u32, sibling_surface_id: u32, above: bool) {
+        let Some(parent_id) = self.subsurfaces.get(&subsurface_id).map(|s| s.parent_id) else {
+            return;
+        };
+        self.subsurface_order.retain(|&id| id != subsurface_id);
+        if sibling_surface_id == parent_id {
+            if above {
+                self.subsurface_order.push(subsurface_id);
+            } else {
+                self.subsurface_order.insert(0, subsurface_id);
+            }
+            return;
+        }
+        let sibling_sub_id = self
+            .subsurfaces
+            .values()
+            .find(|s| s.parent_id == parent_id && s.surface_id == sibling_surface_id)
+            .map(|s| s.subsurface_id);
+        if let Some(sib_id) = sibling_sub_id
+            && let Some(pos) = self.subsurface_order.iter().position(|&id| id == sib_id)
+        {
+            let idx = if above { pos + 1 } else { pos };
+            self.subsurface_order.insert(idx, subsurface_id);
+        } else {
+            self.subsurface_order.push(subsurface_id);
+        }
+    }
+
+    pub fn apply_subsurface_positions(&mut self, parent_id: u32) {
+        for sub in self.subsurfaces.values_mut() {
+            if sub.parent_id == parent_id {
+                sub.x = sub.pending_x;
+                sub.y = sub.pending_y;
+            }
+        }
+    }
+
+    pub fn child_subsurfaces(&self, parent_id: u32) -> Vec<Subsurface> {
+        self.subsurface_order
+            .iter()
+            .filter_map(|id| self.subsurfaces.get(id).copied())
+            .filter(|s| s.parent_id == parent_id)
+            .collect()
     }
 
     pub fn attach(&mut self, surface_id: u32, buffer_id: Option<u32>) {

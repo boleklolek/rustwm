@@ -33,6 +33,7 @@ pub const ZXDG_TOPLEVEL_DECORATION_DESTROY_OPCODE: u16 = 0;
 pub const ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE: u16 = 1;
 pub const ZXDG_TOPLEVEL_DECORATION_UNSET_MODE_OPCODE: u16 = 2;
 pub const ZXDG_TOPLEVEL_DECORATION_CONFIGURE_EVENT: u16 = 0;
+pub const ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE: u32 = 1;
 pub const ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE: u32 = 2;
 
 pub const XDG_TOPLEVEL_DESTROY_OPCODE: u16 = 0;
@@ -285,13 +286,26 @@ pub fn send_popup_done(stream: &UnixStream, popup_id: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Envía `zxdg_toplevel_decoration_v1::configure(SERVER_SIDE)`.
-pub fn send_decoration_server_side(stream: &UnixStream, decoration_id: u32) -> io::Result<()> {
+/// Envía `zxdg_toplevel_decoration_v1::configure(mode)`.
+pub fn send_decoration_mode(
+    stream: &UnixStream,
+    decoration_id: u32,
+    mode: u32,
+) -> io::Result<()> {
     let ev = WaylandMessage::serialize(
         decoration_id,
         ZXDG_TOPLEVEL_DECORATION_CONFIGURE_EVENT,
-        &ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE.to_ne_bytes(),
+        &mode.to_ne_bytes(),
     );
     send_msg(stream, &ev, &[])?;
     Ok(())
+}
+
+/// Envía `zxdg_toplevel_decoration_v1::configure(SERVER_SIDE)`.
+pub fn send_decoration_server_side(stream: &UnixStream, decoration_id: u32) -> io::Result<()> {
+    send_decoration_mode(
+        stream,
+        decoration_id,
+        ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE,
+    )
 }

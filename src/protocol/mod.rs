@@ -21,7 +21,7 @@ use std::os::unix::net::UnixStream;
 use crate::wire::{WaylandMessage, decode_wl_string, encode_wl_string, send_msg};
 use crate::wm::{WindowManager, WindowState};
 use dmabuf::{
-    DmabufBuffer, DmabufParams, ZWP_LINUX_BUFFER_PARAMS_V1_ADD_OPCODE,
+    DmabufBuffer, DmabufParams, DmabufPlane, ZWP_LINUX_BUFFER_PARAMS_V1_ADD_OPCODE,
     ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED_OPCODE, ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_OPCODE,
     ZWP_LINUX_BUFFER_PARAMS_V1_DESTROY_OPCODE, ZWP_LINUX_DMABUF_V1_CREATE_PARAMS_OPCODE,
     ZWP_LINUX_DMABUF_V1_DESTROY_OPCODE, send_dmabuf_formats, send_dmabuf_params_created,
@@ -64,8 +64,9 @@ use xdg::{
     XDG_WM_BASE_DESTROY_OPCODE, XDG_WM_BASE_GET_XDG_SURFACE_OPCODE, XDG_WM_BASE_PONG_OPCODE,
     XdgPopupInfo, XdgPositionerInfo, XdgState, ZXDG_DECORATION_MANAGER_DESTROY_OPCODE,
     ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE,
-    ZXDG_TOPLEVEL_DECORATION_DESTROY_OPCODE, ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE,
-    ZXDG_TOPLEVEL_DECORATION_UNSET_MODE_OPCODE, send_decoration_server_side,
+    ZXDG_TOPLEVEL_DECORATION_DESTROY_OPCODE, ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE,
+    ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE, ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE,
+    ZXDG_TOPLEVEL_DECORATION_UNSET_MODE_OPCODE, send_decoration_mode, send_decoration_server_side,
     send_initial_configure, send_popup_configure,
 };
 
@@ -163,6 +164,7 @@ pub struct ClientState {
     pub data_offers: HashMap<u32, (u64, u32)>,
     pub pending_data_actions: Vec<DataDeviceAction>,
     next_server_id: u32,
+    pub dmabuf_enabled: bool,
     pub dirty: bool,
 }
 
@@ -206,6 +208,7 @@ impl ClientState {
             data_offers: HashMap::new(),
             pending_data_actions: Vec::new(),
             next_server_id: 0xFF00_0000,
+            dmabuf_enabled: true,
             dirty: false,
         }
     }
@@ -245,12 +248,7 @@ impl ClientState {
             ObjectKind::Registry => self.handle_registry(stream, msg, wm),
             ObjectKind::Compositor => self.handle_compositor(msg),
             ObjectKind::Subcompositor => self.handle_subcompositor(msg),
-            ObjectKind::Subsurface => {
-                if msg.opcode == 0 {
-                    self.objects.remove(&msg.object_id);
-                }
-                Ok(())
-            }
+            ObjectKind::Subsurface => self.handle_subsurface(msg),
             ObjectKind::Surface => self.handle_surface(stream, msg, wm),
             ObjectKind::Region => {
                 if msg.opcode == 0 {
@@ -336,7 +334,7 @@ impl ClientState {
                 Ok(())
             }
             ObjectKind::DecorationManager => self.handle_decoration_manager(stream, msg),
-            ObjectKind::ToplevelDecoration => self.handle_toplevel_decoration(stream, msg),
+            ObjectKind::ToplevelDecoration => self.handle_toplevel_decoration(stream, msg, wm),
             ObjectKind::LinuxDmabuf => self.handle_linux_dmabuf(msg),
             ObjectKind::DmabufParams => self.handle_dmabuf_params(stream, msg),
             ObjectKind::DmabufBuffer => {
@@ -405,7 +403,9 @@ impl ClientState {
                     1,
                 )?;
                 announce_global(stream, new_registry_id, 8, "wl_subcompositor", 1)?;
-                announce_global(stream, new_registry_id, 9, "zwp_linux_dmabuf_v1", 3)?;
+                if self.dmabuf_enabled {
+                    announce_global(stream, new_registry_id, 9, "zwp_linux_dmabuf_v1", 3)?;
+                }
                 announce_global(stream, new_registry_id, 10, "wp_viewporter", 1)?;
                 announce_global(
                     stream,
@@ -573,7 +573,40 @@ impl ClientState {
             }
             1 if msg.payload.len() >= 12 => {
                 let sub_id = read_u32(&msg.payload, 0)?;
+                let surface_id = read_u32(&msg.payload, 4)?;
+                let parent_id = read_u32(&msg.payload, 8)?;
                 self.objects.insert(sub_id, ObjectKind::Subsurface);
+                self.surfaces.create_subsurface(sub_id, surface_id, parent_id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_subsurface(&mut self, msg: &WaylandMessage) -> io::Result<()> {
+        match msg.opcode {
+            0 => {
+                self.surfaces.destroy_subsurface(msg.object_id);
+                self.objects.remove(&msg.object_id);
+            }
+            1 if msg.payload.len() >= 8 => {
+                let x = read_i32(&msg.payload, 0)?;
+                let y = read_i32(&msg.payload, 4)?;
+                self.surfaces.set_subsurface_position(msg.object_id, x, y);
+            }
+            2 if msg.payload.len() >= 4 => {
+                let sibling = read_u32(&msg.payload, 0)?;
+                self.surfaces.place_subsurface(msg.object_id, sibling, true);
+            }
+            3 if msg.payload.len() >= 4 => {
+                let sibling = read_u32(&msg.payload, 0)?;
+                self.surfaces.place_subsurface(msg.object_id, sibling, false);
+            }
+            4 => {
+                self.surfaces.set_subsurface_sync(msg.object_id, true);
+            }
+            5 => {
+                self.surfaces.set_subsurface_sync(msg.object_id, false);
             }
             _ => {}
         }
@@ -605,20 +638,44 @@ impl ClientState {
         &mut self,
         stream: &UnixStream,
         msg: &WaylandMessage,
+        wm: &mut WindowManager,
     ) -> io::Result<()> {
         match msg.opcode {
             ZXDG_TOPLEVEL_DECORATION_DESTROY_OPCODE => {
                 self.xdg.deco_to_toplevel.remove(&msg.object_id);
                 self.objects.remove(&msg.object_id);
             }
-            ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE
-            | ZXDG_TOPLEVEL_DECORATION_UNSET_MODE_OPCODE => {
+            ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE => {
+                let requested = if msg.payload.len() >= 4 {
+                    read_u32(&msg.payload, 0)?
+                } else {
+                    ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
+                };
+                let is_csd = requested == ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE;
+                let mode = if is_csd {
+                    ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+                } else {
+                    ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
+                };
+                send_decoration_mode(stream, msg.object_id, mode)?;
+                if let Some(&toplevel_id) = self.xdg.deco_to_toplevel.get(&msg.object_id) {
+                    wm.set_client_side_decoration_by_toplevel(self.client_id, toplevel_id, is_csd);
+                    if let Some(&xdg_surface_id) = self.xdg.toplevel_to_xdg_surface.get(&toplevel_id)
+                    {
+                        let serial = self.xdg.next_serial();
+                        send_initial_configure(stream, xdg_surface_id, toplevel_id, serial)?;
+                    }
+                }
+            }
+            ZXDG_TOPLEVEL_DECORATION_UNSET_MODE_OPCODE => {
                 send_decoration_server_side(stream, msg.object_id)?;
-                if let Some(&toplevel_id) = self.xdg.deco_to_toplevel.get(&msg.object_id)
-                    && let Some(&xdg_surface_id) = self.xdg.toplevel_to_xdg_surface.get(&toplevel_id)
-                {
-                    let serial = self.xdg.next_serial();
-                    send_initial_configure(stream, xdg_surface_id, toplevel_id, serial)?;
+                if let Some(&toplevel_id) = self.xdg.deco_to_toplevel.get(&msg.object_id) {
+                    wm.set_client_side_decoration_by_toplevel(self.client_id, toplevel_id, false);
+                    if let Some(&xdg_surface_id) = self.xdg.toplevel_to_xdg_surface.get(&toplevel_id)
+                    {
+                        let serial = self.xdg.next_serial();
+                        send_initial_configure(stream, xdg_surface_id, toplevel_id, serial)?;
+                    }
                 }
             }
             _ => {}
@@ -684,6 +741,7 @@ impl ClientState {
                         })
                 });
 
+                self.surfaces.apply_subsurface_positions(msg.object_id);
                 wm.attach_buffer(self.client_id, msg.object_id, buffer_id);
                 wm.commit_surface(
                     self.client_id,
@@ -845,13 +903,21 @@ impl ClientState {
                 let plane_idx = read_u32(&msg.payload, 0)?;
                 let offset = read_i32(&msg.payload, 4)?;
                 let stride = read_i32(&msg.payload, 8)?;
+                let mod_hi = read_u32(&msg.payload, 12)?;
+                let mod_lo = read_u32(&msg.payload, 16)?;
+                let modifier = (u64::from(mod_hi) << 32) | u64::from(mod_lo);
                 if let Some(fd) = self.pending_fds.pop_front()
-                    && plane_idx == 0
                     && let Some(p) = self.dmabuf_params.get_mut(&msg.object_id)
                 {
-                    p.fd = Some(fd);
-                    p.offset = offset;
-                    p.stride = stride;
+                    if p.modifier.is_none() {
+                        p.modifier = Some(modifier);
+                    }
+                    p.planes.push(DmabufPlane {
+                        plane_idx,
+                        fd,
+                        offset,
+                        stride,
+                    });
                 }
             }
             ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_OPCODE if msg.payload.len() >= 16 => {
@@ -859,19 +925,19 @@ impl ClientState {
                 let height = read_i32(&msg.payload, 4)?;
                 let format = read_u32(&msg.payload, 8)?;
                 if let Some(mut params) = self.dmabuf_params.remove(&msg.object_id)
-                    && let Some(fd) = params.fd.take()
+                    && !params.planes.is_empty()
                 {
+                    params.planes.sort_by_key(|pl| pl.plane_idx);
                     let buf_id = self.alloc_server_id();
                     self.objects.insert(buf_id, ObjectKind::DmabufBuffer);
                     self.dmabuf_buffers.insert(
                         buf_id,
                         DmabufBuffer {
-                            fd,
+                            planes: params.planes,
                             width,
                             height,
-                            offset: params.offset,
-                            stride: params.stride,
                             format,
+                            modifier: params.modifier.unwrap_or(0x00FF_FFFF_FFFF_FFFF),
                         },
                     );
                     send_dmabuf_params_created(stream, msg.object_id, buf_id)?;
@@ -885,18 +951,18 @@ impl ClientState {
                 let height = read_i32(&msg.payload, 8)?;
                 let format = read_u32(&msg.payload, 12)?;
                 if let Some(mut params) = self.dmabuf_params.remove(&msg.object_id)
-                    && let Some(fd) = params.fd.take()
+                    && !params.planes.is_empty()
                 {
+                    params.planes.sort_by_key(|pl| pl.plane_idx);
                     self.objects.insert(buf_id, ObjectKind::DmabufBuffer);
                     self.dmabuf_buffers.insert(
                         buf_id,
                         DmabufBuffer {
-                            fd,
+                            planes: params.planes,
                             width,
                             height,
-                            offset: params.offset,
-                            stride: params.stride,
                             format,
+                            modifier: params.modifier.unwrap_or(0x00FF_FFFF_FFFF_FFFF),
                         },
                     );
                 }
@@ -1400,6 +1466,72 @@ mod tests {
     }
 
     #[test]
+    fn xdg_decoration_client_side_disables_ssd_and_titlebar() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        let win_id = wm.create_window(1, 20, 21, 22);
+        assert!(wm.windows[0].has_ssd());
+
+        state.objects.insert(20, ObjectKind::Surface);
+        state.objects.insert(21, ObjectKind::XdgSurface);
+        state.objects.insert(22, ObjectKind::XdgToplevel);
+        state.objects.insert(30, ObjectKind::DecorationManager);
+        state.xdg.register_xdg_surface(21, 20);
+        state.xdg.attach_toplevel(21, 22);
+
+        let mut get_deco = Vec::new();
+        get_deco.extend_from_slice(&31u32.to_ne_bytes());
+        get_deco.extend_from_slice(&22u32.to_ne_bytes());
+        let raw_get = WaylandMessage::serialize(
+            30,
+            ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE,
+            &get_deco,
+        );
+        state
+            .handle_message(&server_sock, &WaylandMessage::parse(&raw_get).unwrap(), &mut wm)
+            .unwrap();
+
+        let raw_set = WaylandMessage::serialize(
+            31,
+            ZXDG_TOPLEVEL_DECORATION_SET_MODE_OPCODE,
+            &xdg::ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE.to_ne_bytes(),
+        );
+        state
+            .handle_message(&server_sock, &WaylandMessage::parse(&raw_set).unwrap(), &mut wm)
+            .unwrap();
+
+        assert!(!wm.windows[0].has_ssd());
+        let wx = wm.windows[0].x;
+        let wy = wm.windows[0].y;
+        // Con CSD, la esquina superior izquierda corresponde directamente al área cliente.
+        assert_eq!(
+            wm.hit_test(wx + 5, wy + 5, 1024, 768),
+            Some(crate::wm::HitTarget::ClientArea {
+                id: win_id,
+                surface_x: 5,
+                surface_y: 5,
+            })
+        );
+
+        let mut buf = [0u8; 256];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let mut offset = 0;
+        let mut last_deco_mode = None;
+        while offset < n {
+            let ev = WaylandMessage::parse(&buf[offset..n]).unwrap();
+            if ev.object_id == 31 && ev.opcode == xdg::ZXDG_TOPLEVEL_DECORATION_CONFIGURE_EVENT {
+                last_deco_mode = Some(u32::from_ne_bytes(ev.payload[0..4].try_into().unwrap()));
+            }
+            offset += ev.size;
+        }
+        assert_eq!(
+            last_deco_mode,
+            Some(xdg::ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE)
+        );
+    }
+
+    #[test]
     fn clipboard_set_selection_and_offer_receive_forwards_fd() {
         let (server_a, _client_a) = UnixStream::pair().expect("UnixStream::pair");
         let (server_b, client_b) = UnixStream::pair().expect("UnixStream::pair");
@@ -1700,7 +1832,7 @@ mod tests {
 
         assert_eq!(state.objects.get(&52), Some(&ObjectKind::DmabufBuffer));
         let buf = state.dmabuf_buffers.get(&52).unwrap();
-        assert_eq!((buf.width, buf.height, buf.stride), (256, 128, 1024));
+        assert_eq!((buf.width, buf.height, buf.planes[0].stride), (256, 128, 1024));
     }
 
     #[test]

@@ -24,21 +24,27 @@ pub const ZWP_LINUX_BUFFER_PARAMS_V1_FAILED_EVENT: u16 = 1;
 const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 
-#[derive(Debug, Default)]
-pub struct DmabufParams {
-    pub fd: Option<OwnedFd>,
+#[derive(Debug)]
+pub struct DmabufPlane {
+    pub plane_idx: u32,
+    pub fd: OwnedFd,
     pub offset: i32,
     pub stride: i32,
 }
 
+#[derive(Debug, Default)]
+pub struct DmabufParams {
+    pub planes: Vec<DmabufPlane>,
+    pub modifier: Option<u64>,
+}
+
 #[derive(Debug)]
 pub struct DmabufBuffer {
-    pub fd: OwnedFd,
+    pub planes: Vec<DmabufPlane>,
     pub width: i32,
     pub height: i32,
-    pub offset: i32,
-    pub stride: i32,
     pub format: u32,
+    pub modifier: u64,
 }
 
 /// Anuncia los formatos (y modificadores si `version >= 3`) DMA-BUF soportados al enlazar `zwp_linux_dmabuf_v1`.

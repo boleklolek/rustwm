@@ -5,6 +5,8 @@
 pub mod desktop_entries;
 pub mod icons;
 pub mod png;
+pub mod settings;
+pub mod svg;
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -12,11 +14,11 @@ use std::time::{Duration, Instant};
 use crate::backend::ppm::{Framebuffer, draw_text_5x7};
 use crate::panel::icons::draw_app_icon_14x14;
 use crate::wm::layout::{
-    CLOCK_MIN_W, START_BTN_W, START_BTN_X, SYS_MON_W, TASKBAR_BTN_H, TASKBAR_BTN_Y_OFF,
+    CLOCK_MIN_W, NET_MON_W, START_BTN_W, START_BTN_X, SYS_MON_W, TASKBAR_BTN_H, TASKBAR_BTN_Y_OFF,
     TASKBAR_HEIGHT, TASKBAR_ITEM_GAP, TASKBAR_ITEM_W, WORKSPACE_COUNT, WS_BTN_GAP, WS_BTN_W,
     taskbar_items_start_x, workspace_switcher_x,
 };
-use crate::wm::{MENU_ITEM_H, MenuEntry, MenuHover, WindowManager};
+use crate::wm::{MENU_ITEM_H, MENU_SEARCH_H, MenuEntry, MenuHover, WindowManager};
 
 struct SysStatsCache {
     last_read: Instant,
@@ -169,6 +171,158 @@ pub fn ms_until_next_minute() -> i32 {
     60_000
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConnectivityStatus {
+    pub wifi_present: bool,
+    pub wifi_up: bool,
+    pub eth_present: bool,
+    pub eth_up: bool,
+    pub bt_present: bool,
+    pub bt_on: bool,
+    pub bt_connected: bool,
+}
+
+struct NetStatsCache {
+    last_read: Instant,
+    status: ConnectivityStatus,
+}
+
+static NET_STATS_CACHE: OnceLock<Mutex<NetStatsCache>> = OnceLock::new();
+
+fn rfkill_radio_on(kind: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/rfkill") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(t) = std::fs::read_to_string(p.join("type")) else {
+            continue;
+        };
+        if t.trim() == kind
+            && let Ok(s) = std::fs::read_to_string(p.join("state"))
+            && s.trim() == "1"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lee el estado de Wi-Fi, Ethernet y Bluetooth desde `/sys/class/{net,bluetooth,rfkill}`,
+/// cacheado cada 2 segundos para no hacer syscalls en cada frame.
+pub fn sample_connectivity_status() -> ConnectivityStatus {
+    let cache_mutex = NET_STATS_CACHE.get_or_init(|| {
+        Mutex::new(NetStatsCache {
+            last_read: Instant::now() - Duration::from_secs(5),
+            status: ConnectivityStatus::default(),
+        })
+    });
+    let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if now.duration_since(cache.last_read) < Duration::from_secs(2) {
+        return cache.status;
+    }
+    cache.last_read = now;
+
+    let mut st = ConnectivityStatus::default();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            // Ignora interfaces virtuales (lo, docker0, tailscale0, etc.)
+            if !p.join("device").exists() {
+                continue;
+            }
+            let is_up = std::fs::read_to_string(p.join("operstate"))
+                .map(|s| s.trim() == "up")
+                .unwrap_or(false);
+            if p.join("wireless").is_dir() {
+                st.wifi_present = true;
+                st.wifi_up |= is_up;
+            } else {
+                st.eth_present = true;
+                st.eth_up |= is_up;
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/sys/class/bluetooth") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("hci") {
+                st.bt_present = true;
+                if name.contains(':') {
+                    st.bt_connected = true;
+                }
+            }
+        }
+    }
+    if st.bt_present {
+        st.bt_on = st.bt_connected || rfkill_radio_on("bluetooth");
+    }
+
+    cache.status = st;
+    st
+}
+
+fn draw_wifi_glyph(fb: &mut Framebuffer, x: i32, y: i32, color: u32) {
+    const ROWS: [&str; 10] = [
+        "............",
+        "..########..",
+        ".#........#.",
+        "............",
+        "...######...",
+        "..#......#..",
+        "............",
+        "....####....",
+        "............",
+        ".....##.....",
+    ];
+    draw_glyph_rows(fb, x, y, &ROWS, color);
+}
+
+fn draw_eth_glyph(fb: &mut Framebuffer, x: i32, y: i32, color: u32) {
+    const ROWS: [&str; 10] = [
+        "....####....",
+        "....#..#....",
+        "....####....",
+        ".....##.....",
+        ".##########.",
+        ".#........#.",
+        "###......###",
+        "#.#......#.#",
+        "###......###",
+        "............",
+    ];
+    draw_glyph_rows(fb, x, y, &ROWS, color);
+}
+
+fn draw_bt_glyph(fb: &mut Framebuffer, x: i32, y: i32, color: u32) {
+    const ROWS: [&str; 10] = [
+        "....##......",
+        "....#.#.....",
+        "..#.#..#....",
+        "...##.#.....",
+        "....##......",
+        "...##.#.....",
+        "..#.#..#....",
+        "....#.#.....",
+        "....##......",
+        "............",
+    ];
+    draw_glyph_rows(fb, x, y, &ROWS, color);
+}
+
+fn draw_glyph_rows(fb: &mut Framebuffer, x: i32, y: i32, rows: &[&str], color: u32) {
+    for (dy, row) in rows.iter().enumerate() {
+        for (dx, ch) in row.bytes().enumerate() {
+            if ch == b'#' {
+                fb.fill_rect(x + dx as i32, y + dy as i32, 1, 1, color);
+            }
+        }
+    }
+}
+
 /// Dibuja la barra de tareas en la parte inferior del `Framebuffer`.
 pub fn render_taskbar(fb: &mut Framebuffer, wm: &WindowManager, clock_text: &str, bg_color: u32) {
     let w = fb.width as i32;
@@ -208,6 +362,24 @@ pub fn render_taskbar(fb: &mut Framebuffer, wm: &WindowManager, clock_text: &str
             _ => None,
         };
         render_menu_column(fb, lx, ly, lw, lh, &left_entries, hover_left);
+        if !wm.menu_apps.is_empty() {
+            let sy = ly + lh - MENU_SEARCH_H - 2;
+            let sx = lx + 4;
+            let sw = lw - 8;
+            let sh = MENU_SEARCH_H - 4;
+            fb.fill_rect(sx, sy, sw, sh, 0xFFF4_F4F4);
+            fb.draw_bevel_rect(sx, sy, sw, sh, false);
+            let max_chars = ((sw - 10).max(12) / 6) as usize;
+            if wm.menu_search.is_empty() {
+                draw_text_5x7(fb, sx + 5, sy + 6, "Buscar...", 0xFF70_7070);
+            } else {
+                let char_count = wm.menu_search.chars().count();
+                let skip = char_count.saturating_sub(max_chars.saturating_sub(1));
+                let visible: String = wm.menu_search.chars().skip(skip).collect();
+                let with_cursor = format!("{visible}|");
+                draw_text_5x7(fb, sx + 5, sy + 6, &with_cursor, 0xFF10_1010);
+            }
+        }
 
         if let Some((rx, ry, rw, rh)) = wm.menu_right_rect(h) {
             let right_entries = wm.menu_subentries();
@@ -249,9 +421,51 @@ pub fn render_taskbar(fb: &mut Framebuffer, wm: &WindowManager, clock_text: &str
         draw_text_5x7(fb, mon_x + 5, y + 11, &mon_text, 0xFF10_1010);
     }
 
+    // Indicadores de conectividad (Wi-Fi, Ethernet, Bluetooth) a la izquierda de CPU/RAM
+    let net_x = mon_x - NET_MON_W - 6;
+    let max_x = if net_x > taskbar_items_start_x() {
+        let net = sample_connectivity_status();
+        fb.fill_rect(net_x, y + TASKBAR_BTN_Y_OFF, NET_MON_W, TASKBAR_BTN_H, 0xFFB0_B0B0);
+        fb.draw_bevel_rect(net_x, y + TASKBAR_BTN_Y_OFF, NET_MON_W, TASKBAR_BTN_H, false);
+
+        let wifi_col = if net.wifi_up {
+            0xFF14_7A2E
+        } else if net.wifi_present {
+            0xFF55_5555
+        } else {
+            0xFF88_8888
+        };
+        let eth_col = if net.eth_up {
+            0xFF14_7A2E
+        } else if net.eth_present {
+            0xFF55_5555
+        } else {
+            0xFF88_8888
+        };
+        let bt_col = if net.bt_connected {
+            0xFF14_48A8
+        } else if net.bt_on {
+            0xFF28_68C8
+        } else if net.bt_present {
+            0xFF55_5555
+        } else {
+            0xFF88_8888
+        };
+
+        let gy = y + TASKBAR_BTN_Y_OFF + 5;
+        draw_wifi_glyph(fb, net_x + 6, gy, wifi_col);
+        draw_eth_glyph(fb, net_x + 25, gy, eth_col);
+        draw_bt_glyph(fb, net_x + 44, gy, bt_col);
+        if net.bt_connected {
+            fb.fill_rect(net_x + 54, gy + 1, 3, 3, 0xFF14_7A2E);
+        }
+        net_x - 4
+    } else {
+        mon_x - 4
+    };
+
     // Lista de ventanas del workspace activo entre el botón Menu y los monitores
     let mut item_x = taskbar_items_start_x();
-    let max_x = mon_x - 4;
 
     for win in &wm.windows {
         if win.workspace != wm.active_workspace {

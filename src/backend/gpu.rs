@@ -15,7 +15,7 @@ use crate::backend::ppm::{DirtyRect, Framebuffer, ThemeConfig, draw_text_5x7};
 use crate::panel::render_taskbar;
 use crate::protocol::ClientState;
 use crate::wm::layout::{
-    BORDER_WIDTH, TASKBAR_HEIGHT, TITLEBAR_HEIGHT, WIN_BTN_SIZE, maximized_window_rect,
+    BORDER_WIDTH, TASKBAR_HEIGHT, TITLEBAR_HEIGHT, WIN_BTN_SIZE, maximized_window_rect_for,
     titlebar_buttons_x,
 };
 use crate::wm::{WindowManager, WindowState};
@@ -68,6 +68,23 @@ const EGL_LINUX_DRM_FOURCC_EXT: i32 = 0x3271;
 const EGL_DMA_BUF_PLANE0_FD_EXT: i32 = 0x3272;
 const EGL_DMA_BUF_PLANE0_OFFSET_EXT: i32 = 0x3273;
 const EGL_DMA_BUF_PLANE0_PITCH_EXT: i32 = 0x3274;
+const EGL_DMA_BUF_PLANE1_FD_EXT: i32 = 0x3275;
+const EGL_DMA_BUF_PLANE1_OFFSET_EXT: i32 = 0x3276;
+const EGL_DMA_BUF_PLANE1_PITCH_EXT: i32 = 0x3277;
+const EGL_DMA_BUF_PLANE2_FD_EXT: i32 = 0x3278;
+const EGL_DMA_BUF_PLANE2_OFFSET_EXT: i32 = 0x3279;
+const EGL_DMA_BUF_PLANE2_PITCH_EXT: i32 = 0x327A;
+const EGL_DMA_BUF_PLANE3_FD_EXT: i32 = 0x3440;
+const EGL_DMA_BUF_PLANE3_OFFSET_EXT: i32 = 0x3441;
+const EGL_DMA_BUF_PLANE3_PITCH_EXT: i32 = 0x3442;
+const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: i32 = 0x3443;
+const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: i32 = 0x3444;
+const EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT: i32 = 0x3445;
+const EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT: i32 = 0x3446;
+const EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT: i32 = 0x3447;
+const EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT: i32 = 0x3448;
+const EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT: i32 = 0x3449;
+const EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT: i32 = 0x344A;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -183,7 +200,8 @@ pub struct GpuRenderer {
     solid_program: u32,
     texture: u32,
     window_textures: HashMap<(u64, u32), u32>,
-    shm_generations: HashMap<(u64, u32), (u64, u32, u32)>,
+    shm_generations: HashMap<(u64, u32), (u64, u32, u32, u32)>,
+    shm_unpack_scratch: Vec<u8>,
     fbo: u32,
     fbo_tex: u32,
     width: u32,
@@ -216,6 +234,7 @@ pub struct GpuRenderer {
     fn_gl_delete_framebuffers: FnGlDeleteFramebuffers,
     fn_gl_bind_framebuffer: FnGlBindFramebuffer,
     fn_gl_draw_arrays: FnGlDrawArrays,
+    #[cfg_attr(not(test), allow(dead_code))]
     fn_gl_read_pixels: FnGlReadPixels,
     pos_loc: i32,
     tex_uniform: i32,
@@ -230,6 +249,7 @@ pub struct GpuRenderer {
     fn_gl_uniform_4f: FnGlUniform4f,
     fn_gl_enable: FnGlEnable,
     fn_gl_disable: FnGlDisable,
+    #[allow(dead_code)]
     fn_gl_scissor: FnGlScissor,
     fn_gl_blend_func: FnGlBlendFunc,
     prev_damage: Option<DirtyRect>,
@@ -423,7 +443,7 @@ impl GpuRenderer {
                 8,
                 EGL_NONE,
             ];
-            let mut configs = [ptr::null_mut(); 32];
+            let mut configs = [ptr::null_mut(); 256];
             let mut num_cfg = 0i32;
             if fn_egl_choose_config(
                 egl_display,
@@ -621,6 +641,7 @@ impl GpuRenderer {
                 texture,
                 window_textures: HashMap::new(),
                 shm_generations: HashMap::new(),
+                shm_unpack_scratch: Vec::new(),
                 fbo,
                 fbo_tex,
                 width,
@@ -843,49 +864,116 @@ impl GpuRenderer {
         }
     }
 
-    /// Importa un DMA-BUF (`fd`, `width`, `height`, `fourcc`, `stride`, `offset`) como textura GLES2 vía `EGLImageKHR`.
-    pub fn import_dmabuf_texture(
+    /// Importa un DMA-BUF (multi-plano y con modificador DRM opcional) como textura GLES2 vía `EGLImageKHR`.
+    pub fn import_dmabuf_buffer(
         &mut self,
         client_id: u64,
         buffer_id: u32,
-        fd: i32,
-        width: i32,
-        height: i32,
-        fourcc: u32,
-        offset: i32,
-        stride: i32,
+        dmabuf: &crate::protocol::dmabuf::DmabufBuffer,
     ) -> Option<u32> {
         if let Some(&tex) = self.window_textures.get(&(client_id, buffer_id)) {
             return Some(tex);
+        }
+        if dmabuf.planes.is_empty() {
+            return None;
         }
         let create_img = self.fn_egl_create_image?;
         let destroy_img = self.fn_egl_destroy_image?;
         let target_tex = self.fn_gl_egl_image_target_tex?;
 
-        let attribs = [
-            0x3057, // EGL_WIDTH
-            width,
-            0x3056, // EGL_HEIGHT
-            height,
-            EGL_LINUX_DRM_FOURCC_EXT,
-            fourcc as i32,
-            EGL_DMA_BUF_PLANE0_FD_EXT,
-            fd,
-            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-            offset,
-            EGL_DMA_BUF_PLANE0_PITCH_EXT,
-            stride,
-            EGL_NONE,
+        const PLANE_ATTRS: [(i32, i32, i32, i32, i32); 4] = [
+            (
+                EGL_DMA_BUF_PLANE0_FD_EXT,
+                EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+                EGL_DMA_BUF_PLANE0_PITCH_EXT,
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+            ),
+            (
+                EGL_DMA_BUF_PLANE1_FD_EXT,
+                EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+                EGL_DMA_BUF_PLANE1_PITCH_EXT,
+                EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+                EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+            ),
+            (
+                EGL_DMA_BUF_PLANE2_FD_EXT,
+                EGL_DMA_BUF_PLANE2_OFFSET_EXT,
+                EGL_DMA_BUF_PLANE2_PITCH_EXT,
+                EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+                EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+            ),
+            (
+                EGL_DMA_BUF_PLANE3_FD_EXT,
+                EGL_DMA_BUF_PLANE3_OFFSET_EXT,
+                EGL_DMA_BUF_PLANE3_PITCH_EXT,
+                EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+                EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+            ),
         ];
+
+        let build_attribs = |with_modifier: bool| -> Vec<i32> {
+            let mut attribs = vec![
+                0x3057, // EGL_WIDTH
+                dmabuf.width,
+                0x3056, // EGL_HEIGHT
+                dmabuf.height,
+                EGL_LINUX_DRM_FOURCC_EXT,
+                dmabuf.format as i32,
+            ];
+            let mod_lo = (dmabuf.modifier & 0xFFFF_FFFF) as u32 as i32;
+            let mod_hi = (dmabuf.modifier >> 32) as u32 as i32;
+            for (idx, plane) in dmabuf.planes.iter().take(4).enumerate() {
+                let (fd_k, off_k, pitch_k, mlo_k, mhi_k) = PLANE_ATTRS[idx];
+                attribs.extend_from_slice(&[
+                    fd_k,
+                    plane.fd.as_raw_fd(),
+                    off_k,
+                    plane.offset,
+                    pitch_k,
+                    plane.stride,
+                ]);
+                if with_modifier {
+                    attribs.extend_from_slice(&[mlo_k, mod_lo, mhi_k, mod_hi]);
+                }
+            }
+            attribs.push(EGL_NONE);
+            attribs
+        };
+
+        let has_valid_mod = dmabuf.modifier != 0x00FF_FFFF_FFFF_FFFF;
         unsafe {
-            let img = create_img(
-                self.egl_display,
-                ptr::null_mut(),
-                EGL_LINUX_DMA_BUF_EXT,
-                ptr::null_mut(),
-                attribs.as_ptr(),
-            );
+            let mut img = if has_valid_mod {
+                let a = build_attribs(true);
+                create_img(
+                    self.egl_display,
+                    ptr::null_mut(),
+                    EGL_LINUX_DMA_BUF_EXT,
+                    ptr::null_mut(),
+                    a.as_ptr(),
+                )
+            } else {
+                ptr::null_mut()
+            };
             if img.is_null() {
+                let a = build_attribs(false);
+                img = create_img(
+                    self.egl_display,
+                    ptr::null_mut(),
+                    EGL_LINUX_DMA_BUF_EXT,
+                    ptr::null_mut(),
+                    a.as_ptr(),
+                );
+            }
+            if img.is_null() {
+                eprintln!(
+                    "[!] EGLImage dmabuf import failed ({}x{}, fourcc=0x{:08x}, mod=0x{:016x}, planes={})",
+                    dmabuf.width,
+                    dmabuf.height,
+                    dmabuf.format,
+                    dmabuf.modifier,
+                    dmabuf.planes.len()
+                );
                 return None;
             }
             let mut tex: c_uint = 0;
@@ -902,20 +990,114 @@ impl GpuRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_surface_tree(
+        &mut self,
+        wm: &WindowManager,
+        client_id: u64,
+        client: &ClientState,
+        surface_id: u32,
+        px: i32,
+        py: i32,
+        max_w: i32,
+        max_h: i32,
+        depth: u8,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        let s = |v: i32| wm.scale_to_phys(v);
+        if let Some(surf) = client.surfaces.surfaces.get(&surface_id)
+            && let Some(buf_id) = surf.attached_buffer
+        {
+            if let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id) {
+                let (lw, lh) = surf.logical_size(shm_buf.width, shm_buf.height);
+                let uv = surf.source_uv(shm_buf.width, shm_buf.height);
+                let tw = s(lw.min(max_w.max(1)));
+                let th = s(lh.min(max_h.max(1)));
+                let tex = self.get_or_upload_shm_texture(
+                    client_id,
+                    buf_id,
+                    shm_buf.width,
+                    shm_buf.height,
+                    shm_buf.stride,
+                    shm_buf.generation,
+                    pixels,
+                );
+                self.draw_rect_tex_uv(tex, px, py, tw, th, uv);
+            } else if let Some(dmabuf) = client.dmabuf_buffers.get(&buf_id)
+                && let Some(tex) = self.import_dmabuf_buffer(client_id, buf_id, dmabuf)
+            {
+                let bw = dmabuf.width.max(1) as u32;
+                let bh = dmabuf.height.max(1) as u32;
+                let (lw, lh) = surf.logical_size(bw, bh);
+                let uv = surf.source_uv(bw, bh);
+                let tw = s(lw.min(max_w.max(1)));
+                let th = s(lh.min(max_h.max(1)));
+                self.draw_rect_tex_uv(tex, px, py, tw, th, uv);
+            }
+        }
+
+        for sub in client.surfaces.child_subsurfaces(surface_id) {
+            self.draw_surface_tree(
+                wm,
+                client_id,
+                client,
+                sub.surface_id,
+                px + s(sub.x),
+                py + s(sub.y),
+                (max_w - sub.x).max(1),
+                (max_h - sub.y).max(1),
+                depth + 1,
+            );
+        }
+    }
+
+    fn pack_shm_rows<'a>(
+        w: u32,
+        h: u32,
+        stride: u32,
+        pixels: &'a [u8],
+        scratch: &'a mut Vec<u8>,
+    ) -> &'a [u8] {
+        let row_bytes = (w as usize) * 4;
+        let src_stride = stride as usize;
+        if src_stride == row_bytes {
+            return pixels;
+        }
+        let rows = h as usize;
+        scratch.clear();
+        scratch.reserve(row_bytes * rows);
+        for row in 0..rows {
+            let start = row * src_stride;
+            let end = start + row_bytes;
+            if end <= pixels.len() {
+                scratch.extend_from_slice(&pixels[start..end]);
+            } else {
+                scratch.resize(row_bytes * rows, 0);
+                break;
+            }
+        }
+        scratch.as_slice()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn get_or_upload_shm_texture(
         &mut self,
         client_id: u64,
         buffer_id: u32,
         w: u32,
         h: u32,
+        stride: u32,
         generation: u64,
         pixels: &[u8],
     ) -> u32 {
         let key = (client_id, buffer_id);
         if let Some(&tex) = self.window_textures.get(&key) {
-            if self.shm_generations.get(&key).copied() == Some((generation, w, h)) {
+            if self.shm_generations.get(&key).copied() == Some((generation, w, h, stride)) {
                 return tex;
             }
+            let packed = Self::pack_shm_rows(w, h, stride, pixels, &mut self.shm_unpack_scratch);
             unsafe {
                 (self.fn_gl_bind_texture)(GL_TEXTURE_2D, tex);
                 (self.fn_gl_tex_image_2d)(
@@ -927,12 +1109,13 @@ impl GpuRenderer {
                     0,
                     GL_RGBA,
                     GL_UNSIGNED_BYTE,
-                    pixels.as_ptr().cast::<c_void>(),
+                    packed.as_ptr().cast::<c_void>(),
                 );
             }
-            self.shm_generations.insert(key, (generation, w, h));
+            self.shm_generations.insert(key, (generation, w, h, stride));
             return tex;
         }
+        let packed = Self::pack_shm_rows(w, h, stride, pixels, &mut self.shm_unpack_scratch);
         let mut tex: c_uint = 0;
         unsafe {
             (self.fn_gl_gen_textures)(1, &mut tex);
@@ -950,11 +1133,11 @@ impl GpuRenderer {
                 0,
                 GL_RGBA,
                 GL_UNSIGNED_BYTE,
-                pixels.as_ptr().cast::<c_void>(),
+                packed.as_ptr().cast::<c_void>(),
             );
         }
         self.window_textures.insert(key, tex);
-        self.shm_generations.insert(key, (generation, w, h));
+        self.shm_generations.insert(key, (generation, w, h, stride));
         tex
     }
 
@@ -968,10 +1151,11 @@ impl GpuRenderer {
         clock_text: &str,
         ui_fb: &mut Framebuffer,
     ) -> Option<(u32, u32)> {
-        self.render_scene_damaged(wm, clients, theme, clock_text, ui_fb, None, None)
+        self.render_scene_damaged(wm, clients, theme, clock_text, ui_fb, None, None, None)
     }
 
-    /// Composición acelerada por GPU con `glScissor` para damage tracking incremental.
+    /// Composición acelerada por GPU (render completo por frame para evitar artefactos
+    /// de daño parcial en swapchains multi-buffer `gbm_surface`).
     #[allow(clippy::too_many_arguments)]
     pub fn render_scene_damaged(
         &mut self,
@@ -980,39 +1164,20 @@ impl GpuRenderer {
         theme: &ThemeConfig,
         clock_text: &str,
         ui_fb: &mut Framebuffer,
-        damage: Option<DirtyRect>,
+        _damage: Option<DirtyRect>,
         cursor: Option<(i32, i32)>,
+        settings_cfg: Option<&crate::config::RustWmConfig>,
     ) -> Option<(u32, u32)> {
-        let effective_damage = match (damage, self.prev_damage) {
-            (Some(d), Some(p)) => Some(d.union(p)),
-            (Some(d), None) => Some(d),
-            (None, _) => None,
-        };
-        self.prev_damage = damage;
+        self.prev_damage = None;
 
         let r = ((theme.desktop_bg >> 16) & 0xFF) as f32 / 255.0;
         let g = ((theme.desktop_bg >> 8) & 0xFF) as f32 / 255.0;
         let b = (theme.desktop_bg & 0xFF) as f32 / 255.0;
-        let mut scissor_active = false;
+        let scissor_active = false;
         unsafe {
             (self.fn_gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
             (self.fn_gl_viewport)(0, 0, self.width as i32, self.height as i32);
-            if let Some(d) = effective_damage
-                && (d.w < self.width as i32 || d.h < self.height as i32)
-            {
-                let x0 = d.x.max(0);
-                let y0 = d.y.max(0);
-                let x1 = (d.x + d.w).min(self.width as i32);
-                let y1 = (d.y + d.h).min(self.height as i32);
-                let sw = (x1 - x0).max(0);
-                let sh = (y1 - y0).max(0);
-                if sw > 0 && sh > 0 {
-                    let gl_y = self.height as i32 - (y0 + sh);
-                    (self.fn_gl_enable)(GL_SCISSOR_TEST);
-                    (self.fn_gl_scissor)(x0, gl_y, sw, sh);
-                    scissor_active = true;
-                }
-            }
+            (self.fn_gl_disable)(GL_SCISSOR_TEST);
             (self.fn_gl_enable)(GL_BLEND);
             (self.fn_gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             (self.fn_gl_clear_color)(r, g, b, 1.0);
@@ -1047,6 +1212,7 @@ impl GpuRenderer {
                     buf_id,
                     shm_buf.width,
                     shm_buf.height,
+                    shm_buf.stride,
                     shm_buf.generation,
                     pixels,
                 );
@@ -1099,8 +1265,9 @@ impl GpuRenderer {
                         self.height as i32,
                     )
                 } else {
+                    let has_ssd = win.has_ssd();
                     let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-                        maximized_window_rect(wm.screen_w, wm.screen_h)
+                        maximized_window_rect_for(wm.screen_w, wm.screen_h, has_ssd)
                     } else {
                         (win.x, win.y, win.width as i32, win.height as i32)
                     };
@@ -1108,121 +1275,95 @@ impl GpuRenderer {
                     let p_wy = s(wy);
                     let p_cw = s(cw);
                     let p_ch = s(ch);
-                    let p_bw = s(BORDER_WIDTH);
-                    let p_th = s(TITLEBAR_HEIGHT);
-                    let p_btn = s(WIN_BTN_SIZE);
-                    let fw = p_cw + p_bw * 2;
-                    let fh = p_ch + p_th + p_bw * 2;
+                    if has_ssd {
+                        let p_bw = s(BORDER_WIDTH);
+                        let p_th = s(TITLEBAR_HEIGHT);
+                        let p_btn = s(WIN_BTN_SIZE);
+                        let fw = p_cw + p_bw * 2;
+                        let fh = p_ch + p_th + p_bw * 2;
 
-                    // Marco SSD + barra de título + botones
-                    self.draw_rect_solid(p_wx, p_wy, fw, fh, 0xFFC0_C0C0);
-                    let tb_x = p_wx + p_bw;
-                    let tb_y = p_wy + p_bw;
-                    let tb_color = if focused {
-                        theme.titlebar_active
+                        // Marco SSD + barra de título + botones
+                        self.draw_rect_solid(p_wx, p_wy, fw, fh, 0xFFC0_C0C0);
+                        let tb_x = p_wx + p_bw;
+                        let tb_y = p_wy + p_bw;
+                        let tb_color = if focused {
+                            theme.titlebar_active
+                        } else {
+                            theme.titlebar_inactive
+                        };
+                        self.draw_rect_solid(tb_x, tb_y, p_cw, p_th, tb_color);
+                        if cw > 0
+                            && cw <= ui_fb.width as i32
+                            && TITLEBAR_HEIGHT <= ui_fb.height as i32
+                        {
+                            ui_fb.fill_rect(0, 0, cw, TITLEBAR_HEIGHT, tb_color);
+                            draw_text_5x7(ui_fb, 6, 7, &win.title, 0xFFFF_FFFF);
+                            let (lmin, lmax, lclose, lby) = titlebar_buttons_x(0, 0, cw);
+                            for (bx, sym) in [(lmin, "_"), (lmax, "O"), (lclose, "X")] {
+                                ui_fb.fill_rect(bx, lby, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
+                                ui_fb.draw_bevel_rect(bx, lby, WIN_BTN_SIZE, WIN_BTN_SIZE, true);
+                                draw_text_5x7(ui_fb, bx + 5, lby + 5, sym, 0xFF10_1010);
+                            }
+                            let mut tb_pixels =
+                                Vec::with_capacity((cw * TITLEBAR_HEIGHT) as usize);
+                            let fb_stride = ui_fb.width as usize;
+                            for row in 0..TITLEBAR_HEIGHT as usize {
+                                let start = row * fb_stride;
+                                tb_pixels
+                                    .extend_from_slice(&ui_fb.pixels[start..start + cw as usize]);
+                            }
+                            unsafe {
+                                (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
+                                (self.fn_gl_tex_image_2d)(
+                                    GL_TEXTURE_2D,
+                                    0,
+                                    GL_RGBA as i32,
+                                    cw,
+                                    TITLEBAR_HEIGHT,
+                                    0,
+                                    GL_RGBA,
+                                    GL_UNSIGNED_BYTE,
+                                    tb_pixels.as_ptr().cast::<c_void>(),
+                                );
+                            }
+                            self.draw_rect_tex(self.texture, tb_x, tb_y, p_cw, p_th);
+                        } else {
+                            let (min_x, max_x, close_x, btn_y) =
+                                titlebar_buttons_x(wx + BORDER_WIDTH, wy + BORDER_WIDTH, cw);
+                            let p_by = s(btn_y);
+                            for bx in [s(min_x), s(max_x), s(close_x)] {
+                                self.draw_rect_solid(bx, p_by, p_btn, p_btn, 0xFFC0_C0C0);
+                            }
+                        }
+
+                        (
+                            wx + BORDER_WIDTH,
+                            wy + BORDER_WIDTH + TITLEBAR_HEIGHT,
+                            cw,
+                            ch,
+                            p_wx + p_bw,
+                            p_wy + p_bw + p_th,
+                            p_cw,
+                            p_ch,
+                        )
                     } else {
-                        theme.titlebar_inactive
-                    };
-                    self.draw_rect_solid(tb_x, tb_y, p_cw, p_th, tb_color);
-                    if cw > 0 && cw <= ui_fb.width as i32 && TITLEBAR_HEIGHT <= ui_fb.height as i32
-                    {
-                        ui_fb.fill_rect(0, 0, cw, TITLEBAR_HEIGHT, tb_color);
-                        draw_text_5x7(ui_fb, 6, 7, &win.title, 0xFFFF_FFFF);
-                        let (lmin, lmax, lclose, lby) = titlebar_buttons_x(0, 0, cw);
-                        for (bx, sym) in [(lmin, "_"), (lmax, "O"), (lclose, "X")] {
-                            ui_fb.fill_rect(bx, lby, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
-                            ui_fb.draw_bevel_rect(bx, lby, WIN_BTN_SIZE, WIN_BTN_SIZE, true);
-                            draw_text_5x7(ui_fb, bx + 5, lby + 5, sym, 0xFF10_1010);
-                        }
-                        let mut tb_pixels = Vec::with_capacity((cw * TITLEBAR_HEIGHT) as usize);
-                        let fb_stride = ui_fb.width as usize;
-                        for row in 0..TITLEBAR_HEIGHT as usize {
-                            let start = row * fb_stride;
-                            tb_pixels.extend_from_slice(&ui_fb.pixels[start..start + cw as usize]);
-                        }
-                        unsafe {
-                            (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
-                            (self.fn_gl_tex_image_2d)(
-                                GL_TEXTURE_2D,
-                                0,
-                                GL_RGBA as i32,
-                                cw,
-                                TITLEBAR_HEIGHT,
-                                0,
-                                GL_RGBA,
-                                GL_UNSIGNED_BYTE,
-                                tb_pixels.as_ptr().cast::<c_void>(),
-                            );
-                        }
-                        self.draw_rect_tex(self.texture, tb_x, tb_y, p_cw, p_th);
-                    } else {
-                        let (min_x, max_x, close_x, btn_y) =
-                            titlebar_buttons_x(wx + BORDER_WIDTH, wy + BORDER_WIDTH, cw);
-                        let p_by = s(btn_y);
-                        for bx in [s(min_x), s(max_x), s(close_x)] {
-                            self.draw_rect_solid(bx, p_by, p_btn, p_btn, 0xFFC0_C0C0);
-                        }
+                        (wx, wy, cw, ch, p_wx, p_wy, p_cw, p_ch)
                     }
-
-                    (
-                        wx + BORDER_WIDTH,
-                        wy + BORDER_WIDTH + TITLEBAR_HEIGHT,
-                        cw,
-                        ch,
-                        p_wx + p_bw,
-                        p_wy + p_bw + p_th,
-                        p_cw,
-                        p_ch,
-                    )
                 };
             self.draw_rect_solid(phys_cx, phys_cy, phys_cw, phys_ch, 0xFF1E_1E1E);
 
-            if let Some(buf_id) = win.buffer_id
-                && let Some(client) = clients.get(&win.client_id)
-            {
-                let surf = client.surfaces.surfaces.get(&win.surface_id);
-                if let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id) {
-                    let (lw, lh) = surf
-                        .map(|sf| sf.logical_size(shm_buf.width, shm_buf.height))
-                        .unwrap_or((shm_buf.width as i32, shm_buf.height as i32));
-                    let uv = surf
-                        .map(|sf| sf.source_uv(shm_buf.width, shm_buf.height))
-                        .unwrap_or((0.0, 0.0, 1.0, 1.0));
-                    let tw = s(lw.min(cw.max(1)));
-                    let th = s(lh.min(ch.max(1)));
-                    let tex = self.get_or_upload_shm_texture(
-                        win.client_id,
-                        buf_id,
-                        shm_buf.width,
-                        shm_buf.height,
-                        shm_buf.generation,
-                        pixels,
-                    );
-                    self.draw_rect_tex_uv(tex, phys_cx, phys_cy, tw, th, uv);
-                } else if let Some(dmabuf) = client.dmabuf_buffers.get(&buf_id)
-                    && let Some(tex) = self.import_dmabuf_texture(
-                        win.client_id,
-                        buf_id,
-                        dmabuf.fd.as_raw_fd(),
-                        dmabuf.width,
-                        dmabuf.height,
-                        dmabuf.format,
-                        dmabuf.offset,
-                        dmabuf.stride,
-                    )
-                {
-                    let bw = dmabuf.width.max(1) as u32;
-                    let bh = dmabuf.height.max(1) as u32;
-                    let (lw, lh) = surf
-                        .map(|sf| sf.logical_size(bw, bh))
-                        .unwrap_or((dmabuf.width, dmabuf.height));
-                    let uv = surf
-                        .map(|sf| sf.source_uv(bw, bh))
-                        .unwrap_or((0.0, 0.0, 1.0, 1.0));
-                    let tw = s(lw.min(cw.max(1)));
-                    let th = s(lh.min(ch.max(1)));
-                    self.draw_rect_tex_uv(tex, phys_cx, phys_cy, tw, th, uv);
-                }
+            if let Some(client) = clients.get(&win.client_id) {
+                self.draw_surface_tree(
+                    wm,
+                    win.client_id,
+                    client,
+                    win.surface_id,
+                    phys_cx,
+                    phys_cy,
+                    cw,
+                    ch,
+                    0,
+                );
             }
 
             // Popups activos asociados a esta ventana
@@ -1251,6 +1392,7 @@ impl GpuRenderer {
                             buf_id,
                             shm_buf.width,
                             shm_buf.height,
+                            shm_buf.stride,
                             shm_buf.generation,
                             pixels,
                         );
@@ -1294,33 +1436,14 @@ impl GpuRenderer {
             }
             if wm.menu_open {
                 let (mx, menu_y, mw, mh) = wm.menu_rect(ui_fb.height as i32);
-                let mut menu_pixels = Vec::with_capacity((mw * mh).max(0) as usize);
-                let stride = ui_fb.width as usize;
-                for row in 0..mh {
-                    let y = (menu_y + row) as usize;
-                    let start = y * stride + mx as usize;
-                    let end = start + mw as usize;
-                    if let Some(slice) = ui_fb.pixels.get(start..end) {
-                        menu_pixels.extend_from_slice(slice);
-                    }
-                }
-                if menu_pixels.len() == (mw * mh) as usize {
-                    unsafe {
-                        (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
-                        (self.fn_gl_tex_image_2d)(
-                            GL_TEXTURE_2D,
-                            0,
-                            GL_RGBA as i32,
-                            mw,
-                            mh,
-                            0,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            menu_pixels.as_ptr().cast::<c_void>(),
-                        );
-                    }
-                    self.draw_rect_tex(self.texture, mx, menu_y, mw, mh);
-                }
+                self.upload_and_draw_ui_rect(ui_fb, mx, menu_y, mw, mh);
+            }
+            if wm.settings_open
+                && let Some(cfg) = settings_cfg
+            {
+                crate::panel::settings::render_settings_window(ui_fb, wm, cfg, true);
+                let (sx, sy, sw, sh) = wm.settings_rect(ui_fb.height as i32);
+                self.upload_and_draw_ui_rect(ui_fb, sx, sy, sw, sh);
             }
         }
 
@@ -1341,6 +1464,7 @@ impl GpuRenderer {
                     buf_id,
                     shm_buf.width,
                     shm_buf.height,
+                    shm_buf.stride,
                     shm_buf.generation,
                     pixels,
                 );
@@ -1382,6 +1506,40 @@ impl GpuRenderer {
 
     /// Lee píxeles RGBA del render target actual (útil en tests headless de GPU).
     #[allow(dead_code)]
+    fn upload_and_draw_ui_rect(&self, ui_fb: &Framebuffer, rx: i32, ry: i32, rw: i32, rh: i32) {
+        if rw <= 0 || rh <= 0 || rx < 0 || ry < 0 {
+            return;
+        }
+        let mut rect_pixels = Vec::with_capacity((rw * rh) as usize);
+        let stride = ui_fb.width as usize;
+        for row in 0..rh {
+            let y = (ry + row) as usize;
+            let start = y * stride + rx as usize;
+            let end = start + rw as usize;
+            if let Some(slice) = ui_fb.pixels.get(start..end) {
+                rect_pixels.extend_from_slice(slice);
+            }
+        }
+        if rect_pixels.len() == (rw * rh) as usize {
+            unsafe {
+                (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
+                (self.fn_gl_tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as i32,
+                    rw,
+                    rh,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rect_pixels.as_ptr().cast::<c_void>(),
+                );
+            }
+            self.draw_rect_tex(self.texture, rx, ry, rw, rh);
+        }
+    }
+
+    #[cfg(test)]
     pub fn read_pixels_rgba(&self) -> Vec<u8> {
         let mut out = vec![0u8; (self.width * self.height * 4) as usize];
         // SAFETY: `out` tiene capacidad exacta `width * height * 4`.
@@ -1461,5 +1619,35 @@ mod tests {
         assert_eq!(rgba[1], 0x34);
         assert_eq!(rgba[2], 0x56);
         assert_eq!(rgba[3], 0xFF);
+    }
+
+    #[test]
+    fn gpu_renderer_creates_gbm_window_surface_on_render_node() {
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(Path::new("/dev/dri/renderD128"))
+            .expect("abrir renderD128");
+        let fd = file.as_raw_fd();
+        let _gpu = GpuRenderer::open_with_drm_fd(fd, 64, 64)
+            .expect("eglCreateWindowSurface con config XRGB8888 debe tener éxito");
+    }
+
+    #[test]
+    fn pack_shm_rows_strips_stride_padding() {
+        // 2x2 pixels with stride=16 (8 bytes pixel data + 8 bytes padding per row)
+        let padded: [u8; 32] = [
+            1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 99, 99, 99, 99,
+            11, 12, 13, 14, 15, 16, 17, 18, 88, 88, 88, 88, 88, 88, 88, 88,
+        ];
+        let mut scratch = Vec::new();
+        let packed = GpuRenderer::pack_shm_rows(2, 2, 16, &padded, &mut scratch);
+        assert_eq!(
+            packed,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18]
+        );
     }
 }

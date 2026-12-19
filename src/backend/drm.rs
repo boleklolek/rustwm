@@ -603,6 +603,10 @@ impl DrmOutput {
     }
 
     /// Procesa eventos de finalización de `PAGE_FLIP` en el descriptor DRM.
+    pub fn is_flip_pending(&self) -> bool {
+        self.flip_pending
+    }
+
     pub fn handle_flip_event(&mut self) -> bool {
         let mut buf = [0u8; 256];
         let mut completed = false;

@@ -1,5 +1,6 @@
 mod backend;
 mod compositor;
+mod config;
 mod panel;
 mod protocol;
 mod script_bridge;
@@ -23,6 +24,8 @@ use backend::drm::DrmOutput;
 use backend::evdev::{BTN_LEFT, EvdevManager, InputAction};
 use backend::gpu::GpuRenderer;
 use backend::ppm::{DirtyRect, Framebuffer, draw_text_5x7, render_frame};
+use config::{RustWmConfig, THEME_PRESETS};
+use panel::settings::{SettingsAction, handle_settings_click, render_settings_window};
 use panel::{current_clock_hhmm, ms_until_next_minute};
 use compositor::{
     DragMode, add_damage, apply_drag_motion, finish_resize_configure, process_data_actions,
@@ -279,6 +282,97 @@ unsafe extern "C" {
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_click_effect(
+    effect: ClickEffect,
+    wm: &mut WindowManager,
+    xwayland: &mut Option<XWaylandManager>,
+    next_client_id: &mut u64,
+    streams: &mut HashMap<u64, UnixStream>,
+    clients: &mut HashMap<u64, ClientState>,
+    pending_close: &mut std::collections::HashSet<(u64, u32)>,
+    frame_damage: &mut Option<DirtyRect>,
+    fb_w: u32,
+    fb_h: u32,
+    socket_name: &str,
+    quiet: bool,
+) -> bool {
+    match effect {
+        ClickEffect::Redraw => {
+            add_damage(frame_damage, DirtyRect::full(fb_w, fb_h));
+            true
+        }
+        ClickEffect::CloseWindow {
+            client_id,
+            toplevel_id,
+        } => {
+            if toplevel_id == 0 {
+                if let Some(xwin) = wm
+                    .windows
+                    .iter()
+                    .find(|w| w.client_id == client_id && w.x11_window.is_some())
+                    .and_then(|w| w.x11_window)
+                {
+                    if let Some(xwl) = xwayland.as_mut() {
+                        xwl.close_window(xwin);
+                    }
+                    wm.remove_x11_window(xwin);
+                    add_damage(frame_damage, DirtyRect::full(fb_w, fb_h));
+                }
+            } else {
+                let key = (client_id, toplevel_id);
+                let already_requested = !pending_close.insert(key);
+                let send_ok = streams
+                    .get(&client_id)
+                    .is_some_and(|s| send_toplevel_close(s, toplevel_id).is_ok());
+                if already_requested || !send_ok {
+                    pending_close.remove(&key);
+                    wm.remove_by_toplevel(client_id, toplevel_id);
+                    add_damage(frame_damage, DirtyRect::full(fb_w, fb_h));
+                }
+            }
+            true
+        }
+        ClickEffect::ConfigureWindow {
+            client_id,
+            xdg_surface_id,
+            toplevel_id,
+            width,
+            height,
+            maximized,
+        } => {
+            if let (Some(stream), Some(client)) =
+                (streams.get(&client_id), clients.get_mut(&client_id))
+            {
+                let serial = client.xdg.next_serial();
+                let _ = send_toplevel_configure(
+                    stream,
+                    xdg_surface_id,
+                    toplevel_id,
+                    serial,
+                    width,
+                    height,
+                    maximized,
+                );
+            }
+            add_damage(frame_damage, DirtyRect::full(fb_w, fb_h));
+            true
+        }
+        ClickEffect::LaunchApp(app) => {
+            let disp =
+                ensure_xwayland_started(xwayland, next_client_id, streams, clients, quiet);
+            spawn_wayland_app(&app, socket_name, disp.as_deref());
+            add_damage(frame_damage, DirtyRect::full(fb_w, fb_h));
+            true
+        }
+        ClickEffect::ExitSession => {
+            RUNNING.store(false, Ordering::SeqCst);
+            true
+        }
+        ClickEffect::None => false,
+    }
+}
+
 fn process_client_socket(
     stream: &UnixStream,
     client: &mut ClientState,
@@ -520,12 +614,15 @@ fn main() -> io::Result<()> {
         None
     };
 
+    let mut user_cfg = RustWmConfig::load_or_create_default();
+    let mut active_theme = user_cfg.to_theme();
     let mut wm = WindowManager::default();
     wm.load_menu_apps();
+    crate::panel::icons::prewarm_icon_index();
     if !quiet {
         println!("Menú Inicio: {} aplicaciones .desktop", wm.menu_apps.len());
     }
-    if let Some(scale) = cli_scale {
+    if let Some(scale) = cli_scale.or(user_cfg.scale) {
         wm.set_scale_factor(scale);
     }
     if let Some(ref spec) = cli_outputs {
@@ -597,7 +694,18 @@ fn main() -> io::Result<()> {
         Box::new(NoopScriptRuntime)
     };
     let mut fb = Framebuffer::new(fb_w, fb_h);
-    let requested_render = cli_render_mode.unwrap_or_else(|| script_runtime.render_mode());
+    let cfg_render = match user_cfg.render_mode.as_str() {
+        "gpu" => RenderBackendMode::Gpu,
+        "cpu" => RenderBackendMode::Cpu,
+        _ => RenderBackendMode::Auto,
+    };
+    let requested_render = cli_render_mode.unwrap_or_else(|| {
+        if user_cfg.render_mode != "auto" {
+            cfg_render
+        } else {
+            script_runtime.render_mode()
+        }
+    });
     let mut gpu_renderer = match requested_render {
         RenderBackendMode::Cpu => None,
         RenderBackendMode::Gpu => {
@@ -620,7 +728,13 @@ fn main() -> io::Result<()> {
             } else {
                 GpuRenderer::open_render_node(fb_w, fb_h)
             };
-            res.ok()
+            match res {
+                Ok(gpu) => Some(gpu),
+                Err(e) => {
+                    eprintln!("[!] GPU init en modo auto falló ({e}); usando CPU");
+                    None
+                }
+            }
         }
     };
     println!(
@@ -633,6 +747,7 @@ fn main() -> io::Result<()> {
         requested_render.as_str()
     );
     let mut streams: HashMap<u64, UnixStream> = HashMap::new();
+    let mut pending_gpu_damage: Option<DirtyRect> = None;
     let mut clients: HashMap<u64, ClientState> = HashMap::new();
     let mut next_client_id: u64 = 1;
     let mut prev_focused_x11: Option<u32> = None;
@@ -671,7 +786,7 @@ fn main() -> io::Result<()> {
     let mut prev_cursor = (cursor_x, cursor_y);
 
     if let Some(drm) = drm_output.as_mut() {
-        let theme = script_runtime.theme();
+        let theme = active_theme;
         render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
         if evdev_fds.is_empty() {
             fb.fill_rect(16, 16, 460, 24, 0xFFB0_2020);
@@ -684,6 +799,17 @@ fn main() -> io::Result<()> {
             );
         }
         drm.present_rect(&fb, DirtyRect::full(fb_w, fb_h), Some((cursor_x, cursor_y)));
+    }
+
+    for cmd in &user_cfg.autostart {
+        let disp = ensure_xwayland_started(
+            &mut xwayland,
+            &mut next_client_id,
+            &mut streams,
+            &mut clients,
+            quiet,
+        );
+        spawn_wayland_app(cmd, &socket_name, disp.as_deref());
     }
 
     while RUNNING.load(Ordering::SeqCst) {
@@ -756,7 +882,9 @@ fn main() -> io::Result<()> {
                             println!("[+] Cliente {cid} conectado");
                         }
                         streams.insert(cid, stream);
-                        clients.insert(cid, ClientState::new(cid));
+                        let mut st = ClientState::new(cid);
+                        st.dmabuf_enabled = gpu_renderer.is_some();
+                        clients.insert(cid, st);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) => {
@@ -869,9 +997,14 @@ fn main() -> io::Result<()> {
             && pollfds[idx].revents & POLLIN != 0
             && let Some(drm) = drm_output.as_mut()
             && drm.handle_flip_event()
-            && drm.has_pending_damage()
         {
-            drm.flush_pending(&fb, Some((cursor_x, cursor_y)));
+            if gpu_renderer.is_some() {
+                if let Some(pending) = pending_gpu_damage.take() {
+                    add_damage(&mut frame_damage, pending);
+                }
+            } else if drm.has_pending_damage() {
+                drm.flush_pending(&fb, Some((cursor_x, cursor_y)));
+            }
         }
 
         let evdev_base = 1 + client_ids.len();
@@ -900,13 +1033,40 @@ fn main() -> io::Result<()> {
                         InputAction::PointerMove { dx, dy } => {
                             cursor_x = (cursor_x + dx).clamp(0, fb_w as i32 - 1);
                             cursor_y = (cursor_y + dy).clamp(0, fb_h as i32 - 1);
+                            let prev_menu_rect = if wm.menu_open {
+                                Some(wm.menu_rect(fb_h as i32))
+                            } else {
+                                None
+                            };
                             if wm.handle_pointer_motion(
                                 cursor_x,
                                 cursor_y,
                                 fb_w as i32,
                                 fb_h as i32,
                             ) {
-                                add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                                if let Some((mx, my, mw, mh)) = prev_menu_rect {
+                                    add_damage(
+                                        &mut frame_damage,
+                                        DirtyRect {
+                                            x: wm.scale_to_phys(mx),
+                                            y: wm.scale_to_phys(my),
+                                            w: wm.scale_to_phys(mw) + 2,
+                                            h: wm.scale_to_phys(mh) + 2,
+                                        },
+                                    );
+                                }
+                                if wm.menu_open {
+                                    let (mx, my, mw, mh) = wm.menu_rect(fb_h as i32);
+                                    add_damage(
+                                        &mut frame_damage,
+                                        DirtyRect {
+                                            x: wm.scale_to_phys(mx),
+                                            y: wm.scale_to_phys(my),
+                                            w: wm.scale_to_phys(mw) + 2,
+                                            h: wm.scale_to_phys(mh) + 2,
+                                        },
+                                    );
+                                }
                             }
 
                             if let Some(ref mut drag) = dragging {
@@ -972,6 +1132,85 @@ fn main() -> io::Result<()> {
                         InputAction::PointerButton { button, pressed } => {
                             if button == BTN_LEFT as u32 {
                                 if pressed {
+                                    if let Some(act) = handle_settings_click(
+                                        &wm,
+                                        &user_cfg,
+                                        cursor_x,
+                                        cursor_y,
+                                        fb_h as i32,
+                                    ) {
+                                        match act {
+                                            SettingsAction::ApplyPreset(idx) => {
+                                                if let Some(&preset) = THEME_PRESETS.get(idx) {
+                                                    user_cfg.apply_preset(preset);
+                                                    active_theme = user_cfg.to_theme();
+                                                }
+                                            }
+                                            SettingsAction::SetRenderMode(mode) => {
+                                                user_cfg.render_mode = mode.to_string();
+                                            }
+                                            SettingsAction::SetScale(sc) => {
+                                                user_cfg.scale = Some(sc);
+                                                wm.set_scale_factor(sc);
+                                            }
+                                            SettingsAction::CycleTerminal => {
+                                                let opts = [
+                                                    "auto",
+                                                    "alacritty",
+                                                    "foot",
+                                                    "kitty",
+                                                    "wezterm",
+                                                    "konsole",
+                                                    "xterm",
+                                                ];
+                                                let cur = opts
+                                                    .iter()
+                                                    .position(|&o| o == user_cfg.terminal)
+                                                    .unwrap_or(0);
+                                                user_cfg.terminal =
+                                                    opts[(cur + 1) % opts.len()].to_string();
+                                            }
+                                            SettingsAction::CycleBrowser => {
+                                                let opts = [
+                                                    "auto",
+                                                    "firefox",
+                                                    "google-chrome-stable",
+                                                    "vivaldi",
+                                                    "chromium",
+                                                    "brave",
+                                                ];
+                                                let cur = opts
+                                                    .iter()
+                                                    .position(|&o| o == user_cfg.browser)
+                                                    .unwrap_or(0);
+                                                user_cfg.browser =
+                                                    opts[(cur + 1) % opts.len()].to_string();
+                                            }
+                                            SettingsAction::ReloadConfig => {
+                                                user_cfg = RustWmConfig::load_or_create_default();
+                                                active_theme = user_cfg.to_theme();
+                                                if let Some(sc) = user_cfg.scale {
+                                                    wm.set_scale_factor(sc);
+                                                }
+                                            }
+                                            SettingsAction::SaveConfig => {
+                                                if let Err(e) = user_cfg.save() {
+                                                    eprintln!("[!] Error guardando config.conf: {e}");
+                                                } else {
+                                                    wm.settings_open = false;
+                                                }
+                                            }
+                                            SettingsAction::Close => {
+                                                wm.settings_open = false;
+                                            }
+                                            SettingsAction::None => {}
+                                        }
+                                        add_damage(
+                                            &mut frame_damage,
+                                            DirtyRect::full(fb_w, fb_h),
+                                        );
+                                        continue;
+                                    }
                                     match wm.hit_test(cursor_x, cursor_y, fb_w as i32, fb_h as i32) {
                                         Some(HitTarget::Titlebar(id)) => {
                                             if let Some(win) = wm.windows.iter().find(|w| w.id == id) {
@@ -1003,100 +1242,26 @@ fn main() -> io::Result<()> {
                                         }
                                         _ => {}
                                     }
-                                    match wm.handle_left_click(
+                                    let effect = wm.handle_left_click(
                                         cursor_x,
                                         cursor_y,
                                         fb_w as i32,
                                         fb_h as i32,
-                                    ) {
-                                        ClickEffect::Redraw => {
-                                            add_damage(
-                                                &mut frame_damage,
-                                                DirtyRect::full(fb_w, fb_h),
-                                            );
-                                        }
-                                        ClickEffect::CloseWindow {
-                                            client_id,
-                                            toplevel_id,
-                                        } => {
-                                            if toplevel_id == 0 {
-                                                if let Some(xwin) = wm
-                                                    .windows
-                                                    .iter()
-                                                    .find(|w| w.client_id == client_id && w.x11_window.is_some())
-                                                    .and_then(|w| w.x11_window)
-                                                {
-                                                    if let Some(xwl) = xwayland.as_mut() {
-                                                        xwl.close_window(xwin);
-                                                    }
-                                                    wm.remove_x11_window(xwin);
-                                                    add_damage(
-                                                        &mut frame_damage,
-                                                        DirtyRect::full(fb_w, fb_h),
-                                                    );
-                                                }
-                                            } else {
-                                                let key = (client_id, toplevel_id);
-                                                let already_requested = !pending_close.insert(key);
-                                                let send_ok = streams
-                                                    .get(&client_id)
-                                                    .is_some_and(|s| send_toplevel_close(s, toplevel_id).is_ok());
-                                                if already_requested || !send_ok {
-                                                    pending_close.remove(&key);
-                                                    wm.remove_by_toplevel(client_id, toplevel_id);
-                                                    add_damage(
-                                                        &mut frame_damage,
-                                                        DirtyRect::full(fb_w, fb_h),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        ClickEffect::ConfigureWindow {
-                                            client_id,
-                                            xdg_surface_id,
-                                            toplevel_id,
-                                            width,
-                                            height,
-                                            maximized,
-                                        } => {
-                                            if let (Some(stream), Some(client)) =
-                                                (streams.get(&client_id), clients.get_mut(&client_id))
-                                            {
-                                                let serial = client.xdg.next_serial();
-                                                let _ = send_toplevel_configure(
-                                                    stream,
-                                                    xdg_surface_id,
-                                                    toplevel_id,
-                                                    serial,
-                                                    width,
-                                                    height,
-                                                    maximized,
-                                                );
-                                            }
-                                            add_damage(
-                                                &mut frame_damage,
-                                                DirtyRect::full(fb_w, fb_h),
-                                            );
-                                        }
-                                        ClickEffect::LaunchApp(app) => {
-                                            let disp = ensure_xwayland_started(
-                                                &mut xwayland,
-                                                &mut next_client_id,
-                                                &mut streams,
-                                                &mut clients,
-                                                quiet,
-                                            );
-                                            spawn_wayland_app(&app, &socket_name, disp.as_deref());
-                                            add_damage(
-                                                &mut frame_damage,
-                                                DirtyRect::full(fb_w, fb_h),
-                                            );
-                                        }
-                                        ClickEffect::ExitSession => {
-                                            RUNNING.store(false, Ordering::SeqCst);
-                                        }
-                                        ClickEffect::None => {}
-                                    }
+                                    );
+                                    dispatch_click_effect(
+                                        effect,
+                                        &mut wm,
+                                        &mut xwayland,
+                                        &mut next_client_id,
+                                        &mut streams,
+                                        &mut clients,
+                                        &mut pending_close,
+                                        &mut frame_damage,
+                                        fb_w,
+                                        fb_h,
+                                        &socket_name,
+                                        quiet,
+                                    );
                                 } else if let Some(prev_drag) = dragging.take() {
                                     finish_resize_configure(
                                         prev_drag,
@@ -1238,10 +1403,38 @@ fn main() -> io::Result<()> {
                             let mods_changed =
                                 mods_depressed != prev_mods || mods_locked != prev_locked;
 
+                            let menu_consumed = if pressed
+                                && !wm.session_locked
+                                && wm.menu_open
+                                && !ctrl_down
+                                && !alt_down
+                                && !matches!(keycode, 42 | 54 | 29 | 97 | 56 | 100 | 58)
+                            {
+                                let effect = wm.handle_menu_key(keycode, shift_down);
+                                dispatch_click_effect(
+                                    effect,
+                                    &mut wm,
+                                    &mut xwayland,
+                                    &mut next_client_id,
+                                    &mut streams,
+                                    &mut clients,
+                                    &mut pending_close,
+                                    &mut frame_damage,
+                                    fb_w,
+                                    fb_h,
+                                    &socket_name,
+                                    quiet,
+                                )
+                            } else {
+                                false
+                            };
+
                             if pressed && !wm.session_locked {
                                 wm.pending_events.push(WmEvent::KeyPressed { keycode });
                             }
-                            let kbd_target_cid = if wm.session_locked {
+                            let kbd_target_cid = if menu_consumed {
+                                None
+                            } else if wm.session_locked {
                                 wm.lock_surface.map(|(cid, _)| cid)
                             } else {
                                 wm.focused_window
@@ -1409,57 +1602,65 @@ fn main() -> io::Result<()> {
                     prev_focused_x11 = cur_focused_x11;
                 }
                 last_clock = current_clock_hhmm();
-                let theme = script_runtime.theme();
+                let theme = active_theme;
 
                 if let Some(ref mut gpu) = gpu_renderer {
-                    let sw_cursor = if drm_output.as_ref().is_some_and(|d| !d.has_hw_cursor()) {
-                        Some((cursor_x, cursor_y))
+                    if drm_output.as_ref().is_some_and(|d| d.is_flip_pending()) {
+                        add_damage(&mut pending_gpu_damage, damage);
                     } else {
-                        None
-                    };
-                    let locked_bo = gpu.render_scene_damaged(
-                        &wm,
-                        &clients,
-                        &theme,
-                        &last_clock,
-                        &mut fb,
-                        Some(damage),
-                        sw_cursor,
-                    );
-                    if let Some(drm) = drm_output.as_mut() {
-                        let async_flip = wm
-                            .focused_window_ref()
-                            .filter(|w| w.state == wm::WindowState::Fullscreen)
-                            .and_then(|w| {
-                                clients
-                                    .get(&w.client_id)
-                                    .and_then(|c| c.surfaces.surfaces.get(&w.surface_id))
-                                    .map(|s| s.async_tearing)
-                            })
-                            .unwrap_or(false);
-                        let ok = locked_bo.is_some_and(|(handle, stride)| {
-                            drm.present_gbm_bo_ex(
-                                handle,
-                                stride,
-                                Some((cursor_x, cursor_y)),
-                                async_flip,
-                            )
-                            .is_ok()
-                        });
-                        if !ok {
+                        let sw_cursor = if drm_output.as_ref().is_some_and(|d| !d.has_hw_cursor()) {
+                            Some((cursor_x, cursor_y))
+                        } else {
+                            None
+                        };
+                        let locked_bo = gpu.render_scene_damaged(
+                            &wm,
+                            &clients,
+                            &theme,
+                            &last_clock,
+                            &mut fb,
+                            Some(damage),
+                            sw_cursor,
+                            Some(&user_cfg),
+                        );
+                        if let Some(drm) = drm_output.as_mut() {
+                            let async_flip = wm
+                                .focused_window_ref()
+                                .filter(|w| w.state == wm::WindowState::Fullscreen)
+                                .and_then(|w| {
+                                    clients
+                                        .get(&w.client_id)
+                                        .and_then(|c| c.surfaces.surfaces.get(&w.surface_id))
+                                        .map(|s| s.async_tearing)
+                                })
+                                .unwrap_or(false);
+                            let ok = locked_bo.is_some_and(|(handle, stride)| {
+                                drm.present_gbm_bo_ex(
+                                    handle,
+                                    stride,
+                                    Some((cursor_x, cursor_y)),
+                                    async_flip,
+                                )
+                                .is_ok()
+                            });
+                            if !ok {
+                                render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
+                                render_settings_window(&mut fb, &wm, &user_cfg, true);
+                                drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
+                            }
+                        } else {
                             render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
-                            drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
-                        }
-                    } else {
-                        render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
-                        if let Err(err) = fb.write_ppm(&ppm_path) {
-                            eprintln!("[!] Error escribiendo PPM: {err}");
-                        } else if !quiet {
-                            println!("    [ppm] Frame exportado a {:?}", ppm_path);
+                            render_settings_window(&mut fb, &wm, &user_cfg, true);
+                            if let Err(err) = fb.write_ppm(&ppm_path) {
+                                eprintln!("[!] Error escribiendo PPM: {err}");
+                            } else if !quiet {
+                                println!("    [ppm] Frame exportado a {:?}", ppm_path);
+                            }
                         }
                     }
                 } else {
                     render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
+                    render_settings_window(&mut fb, &wm, &user_cfg, false);
                     if let Some(drm) = drm_output.as_mut() {
                         drm.present_rect(&fb, damage, Some((cursor_x, cursor_y)));
                     } else if let Err(err) = fb.write_ppm(&ppm_path) {

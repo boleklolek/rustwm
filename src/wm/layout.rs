@@ -19,6 +19,7 @@ pub const TASKBAR_ITEM_GAP: i32 = 4;
 pub const WS_BTN_W: i32 = 18;
 pub const WS_BTN_GAP: i32 = 2;
 pub const SYS_MON_W: i32 = 82;
+pub const NET_MON_W: i32 = 62;
 pub const CLOCK_MIN_W: i32 = 46;
 
 pub const MENU_X: i32 = 4;
@@ -49,13 +50,27 @@ pub const fn taskbar_items_start_x() -> i32 {
 }
 
 /// Geometría `(wx, wy, cw, ch)` de una ventana maximizada descontando bordes, título y taskbar.
+#[allow(dead_code)]
 pub const fn maximized_window_rect(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
-    (
-        0,
-        0,
-        screen_w - BORDER_WIDTH * 2,
-        screen_h - TASKBAR_HEIGHT - TITLEBAR_HEIGHT - BORDER_WIDTH * 2,
-    )
+    maximized_window_rect_for(screen_w, screen_h, true)
+}
+
+/// Geometría `(wx, wy, cw, ch)` de una ventana maximizada según use decoraciones SSD o CSD.
+pub const fn maximized_window_rect_for(
+    screen_w: i32,
+    screen_h: i32,
+    has_ssd: bool,
+) -> (i32, i32, i32, i32) {
+    if has_ssd {
+        (
+            0,
+            0,
+            screen_w - BORDER_WIDTH * 2,
+            screen_h - TASKBAR_HEIGHT - TITLEBAR_HEIGHT - BORDER_WIDTH * 2,
+        )
+    } else {
+        (0, 0, screen_w, screen_h - TASKBAR_HEIGHT)
+    }
 }
 
 /// Posiciones `(min_x, max_x, close_x, btn_y)` de los botones de ventana en la barra de título.

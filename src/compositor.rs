@@ -12,7 +12,7 @@ use crate::protocol::data_device::{
 use crate::protocol::seat::{send_keyboard_enter, send_keyboard_leave, send_keyboard_modifiers};
 use crate::protocol::xdg::send_toplevel_configure;
 use crate::protocol::{ClientState, ObjectKind};
-use crate::wm::layout::{BORDER_WIDTH, TITLEBAR_HEIGHT, maximized_window_rect};
+use crate::wm::layout::maximized_window_rect_for;
 use crate::wm::{
     RESIZE_BOTTOM, RESIZE_LEFT, RESIZE_RIGHT, RESIZE_TOP, Window, WindowManager, WindowState,
     WmAction,
@@ -42,21 +42,24 @@ pub enum DragMode {
     },
 }
 
-/// Devuelve el rectángulo completo (marco SSD incluido) de una ventana.
+/// Devuelve el rectángulo completo (marco SSD incluido si aplica) de una ventana.
 pub fn window_frame_rect(win: &Window, screen_w: i32, screen_h: i32) -> DirtyRect {
     if win.state == WindowState::Fullscreen {
         return DirtyRect::full(screen_w.max(0) as u32, screen_h.max(0) as u32);
     }
+    let has_ssd = win.has_ssd();
     let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-        maximized_window_rect(screen_w, screen_h)
+        maximized_window_rect_for(screen_w, screen_h, has_ssd)
     } else {
         (win.x, win.y, win.width as i32, win.height as i32)
     };
+    let bw = win.border_width();
+    let th = win.titlebar_height();
     DirtyRect {
         x: wx,
         y: wy,
-        w: cw + BORDER_WIDTH * 2,
-        h: ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2,
+        w: cw + bw * 2,
+        h: ch + th + bw * 2,
     }
 }
 

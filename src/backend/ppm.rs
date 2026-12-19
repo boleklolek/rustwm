@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::panel::render_taskbar;
 use crate::protocol::ClientState;
 use crate::wm::layout::{
-    BORDER_WIDTH, TITLEBAR_HEIGHT, WIN_BTN_SIZE, maximized_window_rect, titlebar_buttons_x,
+    BORDER_WIDTH, TITLEBAR_HEIGHT, WIN_BTN_SIZE, maximized_window_rect_for, titlebar_buttons_x,
 };
 use crate::wm::{WindowManager, WindowState};
 
@@ -346,6 +346,57 @@ pub fn draw_text_5x7(fb: &mut Framebuffer, x: i32, y: i32, text: &str, color: u3
 }
 
 /// Compone el escritorio completo: fondo, ventanas apiladas con marco SSD y barra inferior.
+#[allow(clippy::too_many_arguments)]
+fn blit_shm_surface_tree(
+    fb: &mut Framebuffer,
+    wm: &WindowManager,
+    client: &ClientState,
+    surface_id: u32,
+    px: i32,
+    py: i32,
+    max_w: i32,
+    max_h: i32,
+    depth: u8,
+) {
+    if depth > 4 {
+        return;
+    }
+    let s = |v: i32| wm.scale_to_phys(v);
+    if let Some(surf) = client.surfaces.surfaces.get(&surface_id)
+        && let Some(buf_id) = surf.attached_buffer
+        && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
+    {
+        let (lw, lh) = surf.logical_size(shm_buf.width, shm_buf.height);
+        let uv = surf.source_uv(shm_buf.width, shm_buf.height);
+        let dst_w = s(lw.min(max_w.max(1)));
+        let dst_h = s(lh.min(max_h.max(1)));
+        fb.blit_shm_scaled(
+            px,
+            py,
+            dst_w,
+            dst_h,
+            shm_buf.width,
+            shm_buf.height,
+            shm_buf.stride,
+            pixels,
+            uv,
+        );
+    }
+    for sub in client.surfaces.child_subsurfaces(surface_id) {
+        blit_shm_surface_tree(
+            fb,
+            wm,
+            client,
+            sub.surface_id,
+            px + s(sub.x),
+            py + s(sub.y),
+            (max_w - sub.x).max(1),
+            (max_h - sub.y).max(1),
+            depth + 1,
+        );
+    }
+}
+
 pub fn render_frame(
     fb: &mut Framebuffer,
     wm: &WindowManager,
@@ -396,8 +447,9 @@ pub fn render_frame(
                     fb.height as i32,
                 )
             } else {
+                let has_ssd = win.has_ssd();
                 let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-                    maximized_window_rect(wm.screen_w, wm.screen_h)
+                    maximized_window_rect_for(wm.screen_w, wm.screen_h, has_ssd)
                 } else {
                     (win.x, win.y, win.width as i32, win.height as i32)
                 };
@@ -406,75 +458,69 @@ pub fn render_frame(
                 let p_wy = s(wy);
                 let p_cw = s(cw);
                 let p_ch = s(ch);
-                let p_bw = s(BORDER_WIDTH);
-                let p_th = s(TITLEBAR_HEIGHT);
-                let p_btn = s(WIN_BTN_SIZE);
 
-                let frame_w = p_cw + p_bw * 2;
-                let frame_h = p_ch + p_th + p_bw * 2;
+                if has_ssd {
+                    let p_bw = s(BORDER_WIDTH);
+                    let p_th = s(TITLEBAR_HEIGHT);
+                    let p_btn = s(WIN_BTN_SIZE);
 
-                // Marco exterior
-                fb.fill_rect(p_wx, p_wy, frame_w, frame_h, 0xFFC0_C0C0);
-                fb.draw_bevel_rect(p_wx, p_wy, frame_w, frame_h, true);
+                    let frame_w = p_cw + p_bw * 2;
+                    let frame_h = p_ch + p_th + p_bw * 2;
 
-                // Barra de título
-                let tb_x = p_wx + p_bw;
-                let tb_y = p_wy + p_bw;
-                let tb_color = if focused {
-                    theme.titlebar_active
+                    // Marco exterior
+                    fb.fill_rect(p_wx, p_wy, frame_w, frame_h, 0xFFC0_C0C0);
+                    fb.draw_bevel_rect(p_wx, p_wy, frame_w, frame_h, true);
+
+                    // Barra de título
+                    let tb_x = p_wx + p_bw;
+                    let tb_y = p_wy + p_bw;
+                    let tb_color = if focused {
+                        theme.titlebar_active
+                    } else {
+                        theme.titlebar_inactive
+                    };
+                    fb.fill_rect(tb_x, tb_y, p_cw, p_th, tb_color);
+                    draw_text_5x7(fb, tb_x + s(6), tb_y + s(7), &win.title, 0xFFFF_FFFF);
+
+                    // Botones de ventana: minimizar, maximizar, cerrar (derecha)
+                    let (min_x, max_x, close_x, btn_y) =
+                        titlebar_buttons_x(wx + BORDER_WIDTH, wy + BORDER_WIDTH, cw);
+                    for (bx, sym) in [(s(min_x), "_"), (s(max_x), "O"), (s(close_x), "X")] {
+                        let p_by = s(btn_y);
+                        fb.fill_rect(bx, p_by, p_btn, p_btn, 0xFFC0_C0C0);
+                        fb.draw_bevel_rect(bx, p_by, p_btn, p_btn, true);
+                        draw_text_5x7(fb, bx + s(5), p_by + s(5), sym, 0xFF10_1010);
+                    }
+
+                    (
+                        wx + BORDER_WIDTH,
+                        wy + BORDER_WIDTH + TITLEBAR_HEIGHT,
+                        cw,
+                        ch,
+                        p_wx + p_bw,
+                        p_wy + p_bw + p_th,
+                        p_cw,
+                        p_ch,
+                    )
                 } else {
-                    theme.titlebar_inactive
-                };
-                fb.fill_rect(tb_x, tb_y, p_cw, p_th, tb_color);
-                draw_text_5x7(fb, tb_x + s(6), tb_y + s(7), &win.title, 0xFFFF_FFFF);
-
-                // Botones de ventana: minimizar, maximizar, cerrar (derecha)
-                let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(wx + BORDER_WIDTH, wy + BORDER_WIDTH, cw);
-                for (bx, sym) in [(s(min_x), "_"), (s(max_x), "O"), (s(close_x), "X")] {
-                    let p_by = s(btn_y);
-                    fb.fill_rect(bx, p_by, p_btn, p_btn, 0xFFC0_C0C0);
-                    fb.draw_bevel_rect(bx, p_by, p_btn, p_btn, true);
-                    draw_text_5x7(fb, bx + s(5), p_by + s(5), sym, 0xFF10_1010);
+                    (wx, wy, cw, ch, p_wx, p_wy, p_cw, p_ch)
                 }
-
-                (
-                    wx + BORDER_WIDTH,
-                    wy + BORDER_WIDTH + TITLEBAR_HEIGHT,
-                    cw,
-                    ch,
-                    p_wx + p_bw,
-                    p_wy + p_bw + p_th,
-                    p_cw,
-                    p_ch,
-                )
             };
 
         // Área cliente
         fb.fill_rect(phys_cx, phys_cy, phys_cw, phys_ch, 0xFF1E_1E1E);
 
-        if let Some(buf_id) = win.buffer_id
-            && let Some(client) = clients.get(&win.client_id)
-            && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
-        {
-            let surf = client.surfaces.surfaces.get(&win.surface_id);
-            let (lw, lh) = surf
-                .map(|sf| sf.logical_size(shm_buf.width, shm_buf.height))
-                .unwrap_or((shm_buf.width as i32, shm_buf.height as i32));
-            let uv = surf
-                .map(|sf| sf.source_uv(shm_buf.width, shm_buf.height))
-                .unwrap_or((0.0, 0.0, 1.0, 1.0));
-            let dst_w = s(lw.min(cw.max(1)));
-            let dst_h = s(lh.min(ch.max(1)));
-            fb.blit_shm_scaled(
+        if let Some(client) = clients.get(&win.client_id) {
+            blit_shm_surface_tree(
+                fb,
+                wm,
+                client,
+                win.surface_id,
                 phys_cx,
                 phys_cy,
-                dst_w,
-                dst_h,
-                shm_buf.width,
-                shm_buf.height,
-                shm_buf.stride,
-                pixels,
-                uv,
+                cw,
+                ch,
+                0,
             );
         }
 
