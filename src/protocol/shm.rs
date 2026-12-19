@@ -22,6 +22,7 @@ pub const WL_BUFFER_DESTROY_OPCODE: u16 = 0;
 pub const WL_BUFFER_RELEASE_EVENT: u16 = 0;
 
 const PROT_READ: i32 = 0x1;
+const PROT_WRITE: i32 = 0x2;
 const MAP_SHARED: i32 = 0x1;
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
@@ -43,10 +44,11 @@ pub struct ShmPool {
     fd: OwnedFd,
     ptr: *mut u8,
     size: usize,
+    writable: bool,
 }
 
 impl ShmPool {
-    /// Mapea `size` bytes del descriptor `fd` en memoria de solo lectura.
+    /// Mapea `size` bytes del descriptor `fd` (lectura/escritura si el FD lo permite).
     pub fn from_fd(fd: OwnedFd, size: usize) -> io::Result<Self> {
         if size == 0 {
             return Err(io::Error::new(
@@ -56,7 +58,24 @@ impl ShmPool {
         }
 
         // SAFETY: `fd` es un descriptor válido propiedad de `OwnedFd` y `size > 0`.
-        let mapped = unsafe { mmap(ptr::null_mut(), size, PROT_READ, MAP_SHARED, fd.as_raw_fd(), 0) };
+        let (mapped, writable) = unsafe {
+            let rw = mmap(
+                ptr::null_mut(),
+                size,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            );
+            if rw != MAP_FAILED {
+                (rw, true)
+            } else {
+                (
+                    mmap(ptr::null_mut(), size, PROT_READ, MAP_SHARED, fd.as_raw_fd(), 0),
+                    false,
+                )
+            }
+        };
         if mapped == MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -65,6 +84,7 @@ impl ShmPool {
             fd,
             ptr: mapped.cast::<u8>(),
             size,
+            writable,
         })
     }
 
@@ -78,11 +98,16 @@ impl ShmPool {
         }
 
         // SAFETY: `self.fd` sigue abierto y `new_size > 0`.
+        let prot = if self.writable {
+            PROT_READ | PROT_WRITE
+        } else {
+            PROT_READ
+        };
         let new_mapped = unsafe {
             mmap(
                 ptr::null_mut(),
                 new_size,
-                PROT_READ,
+                prot,
                 MAP_SHARED,
                 self.fd.as_raw_fd(),
                 0,
@@ -106,6 +131,15 @@ impl ShmPool {
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: `self.ptr` apunta a `self.size` bytes mapeados con `PROT_READ` hasta `Drop`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.size) }
+    }
+
+    /// Retorna una vista mutable de los bytes mapeados si el pool es escribible.
+    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        if !self.writable {
+            return None;
+        }
+        // SAFETY: `self.ptr` apunta a `self.size` bytes mapeados con `PROT_READ | PROT_WRITE`.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) })
     }
 
     pub fn size(&self) -> usize {
@@ -276,6 +310,16 @@ impl ShmState {
         let pool = self.pool_storage.get(&buf.pool_uid)?;
         let pixels = buf.pixels(pool)?;
         Some((buf, pixels))
+    }
+
+    /// Devuelve copia de metadatos y slice mutable del buffer SHM (para `screencopy`).
+    pub fn buffer_pixels_mut(&mut self, buffer_id: u32) -> Option<(ShmBuffer, &mut [u8])> {
+        let buf = self.buffers.get(&buffer_id)?.clone();
+        let byte_len = (buf.stride as usize).checked_mul(buf.height as usize)?;
+        let end = buf.offset.checked_add(byte_len)?;
+        let pool = self.pool_storage.get_mut(&buf.pool_uid)?;
+        let slice = pool.as_mut_slice()?.get_mut(buf.offset..end)?;
+        Some((buf, slice))
     }
 }
 

@@ -5,7 +5,7 @@
 use std::io;
 use std::os::unix::net::UnixStream;
 
-use crate::wire::{WaylandMessage, send_msg};
+use crate::wire::{WaylandMessage, encode_wl_string, send_msg};
 use crate::wm::WindowManager;
 
 use super::{ClientState, ObjectKind, read_i32, read_u32};
@@ -167,7 +167,162 @@ impl ClientState {
                     self.objects.remove(&msg.object_id);
                 }
             }
+            ObjectKind::ScreencopyManager => {
+                let version = self
+                    .screencopy_versions
+                    .get(&msg.object_id)
+                    .copied()
+                    .unwrap_or(1);
+                match msg.opcode {
+                    0 if msg.payload.len() >= 12 => {
+                        let frame_id = read_u32(&msg.payload, 0)?;
+                        let region = (0, 0, wm.screen_w.max(1), wm.screen_h.max(1));
+                        self.init_screencopy_frame(stream, frame_id, region, version)?;
+                    }
+                    1 if msg.payload.len() >= 28 => {
+                        let frame_id = read_u32(&msg.payload, 0)?;
+                        let x = read_i32(&msg.payload, 12)?;
+                        let y = read_i32(&msg.payload, 16)?;
+                        let w = read_i32(&msg.payload, 20)?;
+                        let h = read_i32(&msg.payload, 24)?;
+                        let rx = x.clamp(0, wm.screen_w.max(1));
+                        let ry = y.clamp(0, wm.screen_h.max(1));
+                        let rw = w.clamp(1, (wm.screen_w - rx).max(1));
+                        let rh = h.clamp(1, (wm.screen_h - ry).max(1));
+                        self.init_screencopy_frame(stream, frame_id, (rx, ry, rw, rh), version)?;
+                    }
+                    2 => {
+                        self.screencopy_versions.remove(&msg.object_id);
+                        self.objects.remove(&msg.object_id);
+                    }
+                    _ => {}
+                }
+            }
+            ObjectKind::ScreencopyFrame => match msg.opcode {
+                0 | 2 if msg.payload.len() >= 4 => {
+                    let buffer_id = read_u32(&msg.payload, 0)?;
+                    if let Some(&region) = self.screencopy_regions.get(&msg.object_id) {
+                        self.pending_screencopy
+                            .push((msg.object_id, buffer_id, region));
+                    }
+                }
+                1 => {
+                    self.screencopy_regions.remove(&msg.object_id);
+                    self.objects.remove(&msg.object_id);
+                }
+                _ => {}
+            },
+            ObjectKind::XdgOutputManager => {
+                let version = self
+                    .xdg_output_versions
+                    .get(&msg.object_id)
+                    .copied()
+                    .unwrap_or(1);
+                match msg.opcode {
+                    0 => {
+                        self.xdg_output_versions.remove(&msg.object_id);
+                        self.objects.remove(&msg.object_id);
+                    }
+                    1 if msg.payload.len() >= 8 => {
+                        let xdg_output_id = read_u32(&msg.payload, 0)?;
+                        let output_id = read_u32(&msg.payload, 4)?;
+                        self.objects.insert(xdg_output_id, ObjectKind::XdgOutput);
+
+                        let mut pos = Vec::with_capacity(8);
+                        pos.extend_from_slice(&0i32.to_ne_bytes());
+                        pos.extend_from_slice(&0i32.to_ne_bytes());
+                        send_msg(
+                            stream,
+                            &WaylandMessage::serialize(xdg_output_id, 0, &pos),
+                            &[],
+                        )?;
+
+                        let mut size = Vec::with_capacity(8);
+                        size.extend_from_slice(&wm.screen_w.max(1).to_ne_bytes());
+                        size.extend_from_slice(&wm.screen_h.max(1).to_ne_bytes());
+                        send_msg(
+                            stream,
+                            &WaylandMessage::serialize(xdg_output_id, 1, &size),
+                            &[],
+                        )?;
+
+                        if version >= 2 {
+                            send_msg(
+                                stream,
+                                &WaylandMessage::serialize(
+                                    xdg_output_id,
+                                    3,
+                                    &encode_wl_string("HEADLESS-1"),
+                                ),
+                                &[],
+                            )?;
+                            send_msg(
+                                stream,
+                                &WaylandMessage::serialize(
+                                    xdg_output_id,
+                                    4,
+                                    &encode_wl_string("Pure Rust Virtual Output"),
+                                ),
+                                &[],
+                            )?;
+                        }
+                        if version < 3 {
+                            send_msg(
+                                stream,
+                                &WaylandMessage::serialize(xdg_output_id, 2, &[]),
+                                &[],
+                            )?;
+                        } else {
+                            // En v3+, zxdg_output_v1.done está deprecado y se usa wl_output.done.
+                            send_msg(
+                                stream,
+                                &WaylandMessage::serialize(
+                                    output_id,
+                                    super::output::WL_OUTPUT_DONE_EVENT,
+                                    &[],
+                                ),
+                                &[],
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ObjectKind::XdgOutput => {
+                if msg.opcode == 0 {
+                    self.objects.remove(&msg.object_id);
+                }
+            }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn init_screencopy_frame(
+        &mut self,
+        stream: &UnixStream,
+        frame_id: u32,
+        region: (i32, i32, i32, i32),
+        version: u32,
+    ) -> io::Result<()> {
+        self.objects.insert(frame_id, ObjectKind::ScreencopyFrame);
+        self.screencopy_regions.insert(frame_id, region);
+        let w = region.2.max(1) as u32;
+        let h = region.3.max(1) as u32;
+        let stride = w * 4;
+        let mut buf_payload = Vec::with_capacity(16);
+        buf_payload.extend_from_slice(&super::shm::WL_SHM_FORMAT_XRGB8888.to_ne_bytes());
+        buf_payload.extend_from_slice(&w.to_ne_bytes());
+        buf_payload.extend_from_slice(&h.to_ne_bytes());
+        buf_payload.extend_from_slice(&stride.to_ne_bytes());
+        send_msg(
+            stream,
+            &WaylandMessage::serialize(frame_id, 0, &buf_payload),
+            &[],
+        )?;
+        if version >= 3 {
+            // buffer_done (event 6, desde v3)
+            send_msg(stream, &WaylandMessage::serialize(frame_id, 6, &[]), &[])?;
         }
         Ok(())
     }

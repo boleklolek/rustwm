@@ -15,8 +15,8 @@ use crate::backend::ppm::{Framebuffer, ThemeConfig};
 use crate::panel::render_taskbar;
 use crate::protocol::ClientState;
 use crate::wm::layout::{
-    BORDER_WIDTH, TASKBAR_HEIGHT, TITLEBAR_HEIGHT, WIN_BTN_SIZE, maximized_window_rect,
-    titlebar_buttons_x,
+    BORDER_WIDTH, MENU_H, MENU_W, MENU_X, TASKBAR_HEIGHT, TITLEBAR_HEIGHT, WIN_BTN_SIZE,
+    maximized_window_rect, titlebar_buttons_x,
 };
 use crate::wm::{WindowManager, WindowState};
 
@@ -1069,6 +1069,44 @@ impl GpuRenderer {
                     self.draw_rect_tex(tex, client_x, client_y, tw, th);
                 }
             }
+
+            // Popups activos asociados a esta ventana
+            if let Some(client) = clients.get(&win.client_id) {
+                let popups: Vec<_> = client
+                    .xdg
+                    .popups
+                    .values()
+                    .filter(|p| p.parent_xdg_surface_id == win.xdg_surface_id)
+                    .copied()
+                    .collect();
+                for popup in popups {
+                    if let Some(surf) = client.surfaces.surfaces.get(&popup.wl_surface_id)
+                        && let Some(buf_id) = surf.attached_buffer
+                        && let Some((shm_buf, pixels)) = client.shm.buffer_pixels(buf_id)
+                    {
+                        let px = client_x + popup.rect.0;
+                        let py = client_y + popup.rect.1;
+                        let pw = shm_buf.width.min(popup.rect.2.max(1) as u32);
+                        let ph = shm_buf.height.min(popup.rect.3.max(1) as u32);
+                        self.draw_rect_solid(
+                            px - 1,
+                            py - 1,
+                            pw as i32 + 2,
+                            ph as i32 + 2,
+                            0xFF80_8080,
+                        );
+                        let tex = self.get_or_upload_shm_texture(
+                            win.client_id,
+                            buf_id,
+                            shm_buf.width,
+                            shm_buf.height,
+                            shm_buf.generation,
+                            pixels,
+                        );
+                        self.draw_rect_tex(tex, px, py, pw as i32, ph as i32);
+                    }
+                }
+            }
         }
 
         let has_fullscreen = wm
@@ -1102,6 +1140,36 @@ impl GpuRenderer {
                     ui_fb.width as i32,
                     TASKBAR_HEIGHT,
                 );
+            }
+            if wm.menu_open {
+                let menu_y = (ui_fb.height as i32 - TASKBAR_HEIGHT - MENU_H).max(0);
+                let mut menu_pixels = Vec::with_capacity((MENU_W * MENU_H) as usize);
+                let stride = ui_fb.width as usize;
+                for row in 0..MENU_H {
+                    let y = (menu_y + row) as usize;
+                    let start = y * stride + MENU_X as usize;
+                    let end = start + MENU_W as usize;
+                    if let Some(slice) = ui_fb.pixels.get(start..end) {
+                        menu_pixels.extend_from_slice(slice);
+                    }
+                }
+                if menu_pixels.len() == (MENU_W * MENU_H) as usize {
+                    unsafe {
+                        (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
+                        (self.fn_gl_tex_image_2d)(
+                            GL_TEXTURE_2D,
+                            0,
+                            GL_RGBA as i32,
+                            MENU_W,
+                            MENU_H,
+                            0,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            menu_pixels.as_ptr().cast::<c_void>(),
+                        );
+                    }
+                    self.draw_rect_tex(self.texture, MENU_X, menu_y, MENU_W, MENU_H);
+                }
             }
         }
 

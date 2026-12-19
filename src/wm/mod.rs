@@ -104,6 +104,7 @@ pub struct WindowManager {
     pub focused_window: Option<u32>,
     pub active_workspace: usize,
     pub menu_open: bool,
+    pub window_menu: Option<(u32, i32, i32)>,
     pub pending_events: Vec<WmEvent>,
     pub pending_spawns: Vec<String>,
     pub pending_configures: Vec<(u64, u32, u32, i32, i32, bool, bool)>,
@@ -123,6 +124,7 @@ impl Default for WindowManager {
             focused_window: None,
             active_workspace: 0,
             menu_open: false,
+            window_menu: None,
             pending_events: Vec::new(),
             pending_spawns: Vec::new(),
             pending_configures: Vec::new(),
@@ -463,6 +465,25 @@ impl WindowManager {
         }
     }
 
+    pub fn open_window_menu_by_toplevel(
+        &mut self,
+        client_id: u64,
+        toplevel_id: u32,
+        rel_x: i32,
+        rel_y: i32,
+    ) {
+        if let Some(win) = self
+            .windows
+            .iter()
+            .find(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+        {
+            let sx = (win.x + BORDER_WIDTH + rel_x).clamp(0, (self.screen_w - 110).max(0));
+            let sy = (win.y + BORDER_WIDTH + TITLEBAR_HEIGHT + rel_y)
+                .clamp(0, (self.screen_h - TASKBAR_HEIGHT - 72).max(0));
+            self.window_menu = Some((win.id, sx, sy));
+        }
+    }
+
     pub fn attach_buffer(&mut self, client_id: u64, surface_id: u32, buffer_id: Option<u32>) {
         if let Some(win) = self
             .windows
@@ -599,6 +620,15 @@ impl WindowManager {
         if self.session_locked {
             return None;
         }
+        if let Some((win_id, mx, my)) = self.window_menu
+            && x >= mx
+            && x < mx + 110
+            && y >= my
+            && y < my + 72
+        {
+            let idx = ((y - my) / 24).clamp(0, 2) as usize;
+            return Some(HitTarget::WindowMenuItem(win_id, idx));
+        }
         if self.menu_open {
             let menu_y = screen_h - TASKBAR_HEIGHT - MENU_H;
             if x >= MENU_X && x < MENU_X + MENU_W && y >= menu_y && y < screen_h - TASKBAR_HEIGHT
@@ -728,14 +758,60 @@ impl WindowManager {
     /// Procesa un clic izquierdo en `(x, y)` y devuelve el efecto a ejecutar.
     pub fn handle_left_click(&mut self, x: i32, y: i32, screen_w: i32, screen_h: i32) -> ClickEffect {
         let Some(target) = self.hit_test(x, y, screen_w, screen_h) else {
-            if self.menu_open {
+            if self.menu_open || self.window_menu.is_some() {
                 self.menu_open = false;
+                self.window_menu = None;
                 return ClickEffect::Redraw;
             }
             return ClickEffect::None;
         };
 
         match target {
+            HitTarget::WindowMenuItem(id, idx) => {
+                self.window_menu = None;
+                match idx {
+                    0 => {
+                        self.apply_action(WmAction::Minimize(id));
+                        ClickEffect::Redraw
+                    }
+                    1 => {
+                        if let Some(win) = self.windows.iter().find(|w| w.id == id).cloned() {
+                            let maximizing = win.state != WindowState::Maximized;
+                            if maximizing {
+                                self.apply_action(WmAction::Maximize(id));
+                                return ClickEffect::ConfigureWindow {
+                                    client_id: win.client_id,
+                                    xdg_surface_id: win.xdg_surface_id,
+                                    toplevel_id: win.toplevel_id,
+                                    width: screen_w - 6,
+                                    height: screen_h - 28 - 22 - 6,
+                                    maximized: true,
+                                };
+                            }
+                            self.apply_action(WmAction::Restore(id));
+                            return ClickEffect::ConfigureWindow {
+                                client_id: win.client_id,
+                                xdg_surface_id: win.xdg_surface_id,
+                                toplevel_id: win.toplevel_id,
+                                width: 640,
+                                height: 480,
+                                maximized: false,
+                            };
+                        }
+                        ClickEffect::Redraw
+                    }
+                    2 => {
+                        if let Some(win) = self.windows.iter().find(|w| w.id == id) {
+                            return ClickEffect::CloseWindow {
+                                client_id: win.client_id,
+                                toplevel_id: win.toplevel_id,
+                            };
+                        }
+                        ClickEffect::Redraw
+                    }
+                    _ => ClickEffect::Redraw,
+                }
+            }
             HitTarget::MenuButton => {
                 self.menu_open = !self.menu_open;
                 ClickEffect::Redraw
@@ -824,6 +900,7 @@ impl WindowManager {
 pub enum HitTarget {
     MenuButton,
     MenuItem(usize),
+    WindowMenuItem(u32, usize),
     WorkspaceButton(usize),
     TaskbarWindow(u32),
     MinimizeButton(u32),

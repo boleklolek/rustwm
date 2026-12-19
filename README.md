@@ -38,6 +38,7 @@ Incluye decoraciones server-side (SSD) de estilo clásico, barra de tareas infer
 | `zwp_idle_inhibit_manager_v1` | 1 | Inhibición de inactividad por superficie |
 | `wp_cursor_shape_manager_v1` | 1 | Formas de cursor estándar (`wp_cursor_shape_device_v1::set_shape`) |
 | `ext_session_lock_manager_v1` | 1 | Bloqueo de sesión y superficie de lock (`ext_session_lock_v1`) |
+| `zwlr_screencopy_manager_v1` | 3 | Captura de pantalla y regiones a `wl_shm` (`grim`, `wf-recorder`) |
 
 ---
 

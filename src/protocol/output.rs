@@ -25,6 +25,7 @@ pub fn send_output_info(
     height: i32,
     refresh_mhz: i32,
     name: &str,
+    version: u32,
 ) -> io::Result<()> {
     let mut geom = Vec::new();
     geom.extend_from_slice(&0i32.to_ne_bytes()); // x
@@ -53,29 +54,35 @@ pub fn send_output_info(
         &[],
     )?;
 
-    send_msg(
-        stream,
-        &WaylandMessage::serialize(output_id, WL_OUTPUT_SCALE_EVENT, &1i32.to_ne_bytes()),
-        &[],
-    )?;
-    send_msg(
-        stream,
-        &WaylandMessage::serialize(output_id, WL_OUTPUT_NAME_EVENT, &encode_wl_string(name)),
-        &[],
-    )?;
-    send_msg(
-        stream,
-        &WaylandMessage::serialize(
-            output_id,
-            WL_OUTPUT_DESCRIPTION_EVENT,
-            &encode_wl_string("Pure Rust Virtual Output"),
-        ),
-        &[],
-    )?;
-    send_msg(
-        stream,
-        &WaylandMessage::serialize(output_id, WL_OUTPUT_DONE_EVENT, &[]),
-        &[],
-    )?;
+    if version >= 2 {
+        send_msg(
+            stream,
+            &WaylandMessage::serialize(output_id, WL_OUTPUT_SCALE_EVENT, &1i32.to_ne_bytes()),
+            &[],
+        )?;
+    }
+    if version >= 4 {
+        send_msg(
+            stream,
+            &WaylandMessage::serialize(output_id, WL_OUTPUT_NAME_EVENT, &encode_wl_string(name)),
+            &[],
+        )?;
+        send_msg(
+            stream,
+            &WaylandMessage::serialize(
+                output_id,
+                WL_OUTPUT_DESCRIPTION_EVENT,
+                &encode_wl_string("Pure Rust Virtual Output"),
+            ),
+            &[],
+        )?;
+    }
+    if version >= 2 {
+        send_msg(
+            stream,
+            &WaylandMessage::serialize(output_id, WL_OUTPUT_DONE_EVENT, &[]),
+            &[],
+        )?;
+    }
     Ok(())
 }

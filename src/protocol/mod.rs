@@ -58,7 +58,8 @@ use xdg::{
     XDG_TOPLEVEL_SET_FULLSCREEN_OPCODE, XDG_TOPLEVEL_SET_MAXIMIZED_OPCODE,
     XDG_TOPLEVEL_SET_MAX_SIZE_OPCODE, XDG_TOPLEVEL_SET_MINIMIZED_OPCODE,
     XDG_TOPLEVEL_SET_MIN_SIZE_OPCODE, XDG_TOPLEVEL_SET_TITLE_OPCODE,
-    XDG_TOPLEVEL_UNSET_FULLSCREEN_OPCODE, XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE,
+    XDG_TOPLEVEL_SHOW_WINDOW_MENU_OPCODE, XDG_TOPLEVEL_UNSET_FULLSCREEN_OPCODE,
+    XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE,
     XDG_WM_BASE_CREATE_POSITIONER_OPCODE,
     XDG_WM_BASE_DESTROY_OPCODE, XDG_WM_BASE_GET_XDG_SURFACE_OPCODE, XDG_WM_BASE_PONG_OPCODE,
     XdgPopupInfo, XdgPositionerInfo, XdgState, ZXDG_DECORATION_MANAGER_DESTROY_OPCODE,
@@ -120,6 +121,10 @@ pub enum ObjectKind {
     SessionLockManager,
     SessionLock,
     SessionLockSurface,
+    ScreencopyManager,
+    ScreencopyFrame,
+    XdgOutputManager,
+    XdgOutput,
 }
 
 /// Estado por cliente conectado al compositor.
@@ -142,6 +147,10 @@ pub struct ClientState {
     pub seat_versions: HashMap<u32, u32>,
     pub cursor_surface: Option<(u32, i32, i32)>,
     pub cursor_shape: Option<u32>,
+    pub screencopy_versions: HashMap<u32, u32>,
+    pub xdg_output_versions: HashMap<u32, u32>,
+    pub screencopy_regions: HashMap<u32, (i32, i32, i32, i32)>,
+    pub pending_screencopy: Vec<(u32, u32, (i32, i32, i32, i32))>,
     pub data_device_ids: Vec<u32>,
     pub data_sources: HashMap<u32, Vec<String>>,
     pub data_offers: HashMap<u32, (u64, u32)>,
@@ -178,6 +187,10 @@ impl ClientState {
             seat_versions: HashMap::new(),
             cursor_surface: None,
             cursor_shape: None,
+            screencopy_versions: HashMap::new(),
+            xdg_output_versions: HashMap::new(),
+            screencopy_regions: HashMap::new(),
+            pending_screencopy: Vec::new(),
             data_device_ids: Vec::new(),
             data_sources: HashMap::new(),
             data_offers: HashMap::new(),
@@ -335,7 +348,11 @@ impl ClientState {
             | ObjectKind::CursorShapeDevice
             | ObjectKind::SessionLockManager
             | ObjectKind::SessionLock
-            | ObjectKind::SessionLockSurface => {
+            | ObjectKind::SessionLockSurface
+            | ObjectKind::ScreencopyManager
+            | ObjectKind::ScreencopyFrame
+            | ObjectKind::XdgOutputManager
+            | ObjectKind::XdgOutput => {
                 self.handle_desktop_extension(stream, msg, kind, wm)
             }
         }
@@ -397,6 +414,20 @@ impl ClientState {
                     "ext_session_lock_manager_v1",
                     1,
                 )?;
+                announce_global(
+                    stream,
+                    new_registry_id,
+                    16,
+                    "zwlr_screencopy_manager_v1",
+                    3,
+                )?;
+                announce_global(
+                    stream,
+                    new_registry_id,
+                    17,
+                    "zxdg_output_manager_v1",
+                    3,
+                )?;
             }
             _ => {}
         }
@@ -436,6 +467,8 @@ impl ClientState {
             "zwp_idle_inhibit_manager_v1" => ObjectKind::IdleInhibitManager,
             "wp_cursor_shape_manager_v1" => ObjectKind::CursorShapeManager,
             "ext_session_lock_manager_v1" => ObjectKind::SessionLockManager,
+            "zwlr_screencopy_manager_v1" => ObjectKind::ScreencopyManager,
+            "zxdg_output_manager_v1" => ObjectKind::XdgOutputManager,
             _ => return Ok(()),
         };
 
@@ -452,10 +485,16 @@ impl ClientState {
                 send_seat_info(stream, new_id, "seat0", version)?;
             }
             ObjectKind::Output => {
-                send_output_info(stream, new_id, 1024, 768, 60_000, "HEADLESS-1")?;
+                send_output_info(stream, new_id, 1024, 768, 60_000, "HEADLESS-1", version)?;
             }
             ObjectKind::LinuxDmabuf => {
                 send_dmabuf_formats(stream, new_id, version)?;
+            }
+            ObjectKind::ScreencopyManager => {
+                self.screencopy_versions.insert(new_id, version);
+            }
+            ObjectKind::XdgOutputManager => {
+                self.xdg_output_versions.insert(new_id, version);
             }
             _ => {}
         }
@@ -954,6 +993,12 @@ impl ClientState {
             XDG_TOPLEVEL_SET_APP_ID_OPCODE => {
                 if let Some((app_id, _)) = decode_wl_string(&msg.payload) {
                     wm.set_app_id(self.client_id, msg.object_id, app_id);
+                }
+            }
+            XDG_TOPLEVEL_SHOW_WINDOW_MENU_OPCODE => {
+                if let (Ok(x), Ok(y)) = (read_i32(&msg.payload, 8), read_i32(&msg.payload, 12)) {
+                    wm.open_window_menu_by_toplevel(self.client_id, msg.object_id, x, y);
+                    self.dirty = true;
                 }
             }
             XDG_TOPLEVEL_MOVE_OPCODE => {
@@ -1888,5 +1933,76 @@ mod tests {
             .unwrap();
         assert!(!wm.session_locked);
         assert_eq!(wm.lock_surface, None);
+    }
+
+    #[test]
+    fn screencopy_and_show_window_menu() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        wm.set_screen_size(800, 600);
+        state.objects.insert(90, ObjectKind::ScreencopyManager);
+        state.screencopy_versions.insert(90, 3);
+        state.objects.insert(20, ObjectKind::Surface);
+        state.surfaces.create_surface(20);
+        state.objects.insert(21, ObjectKind::XdgSurface);
+        state.xdg.register_xdg_surface(21, 20);
+        state.objects.insert(22, ObjectKind::XdgToplevel);
+        state.xdg.attach_toplevel(21, 22);
+        let win_id = wm.create_window(1, 20, 21, 22);
+
+        // capture_output(frame=91, overlay_cursor=0, output=1)
+        let mut cap = Vec::new();
+        cap.extend_from_slice(&91u32.to_ne_bytes());
+        cap.extend_from_slice(&0i32.to_ne_bytes());
+        cap.extend_from_slice(&1u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(90, 0, &cap)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        let mut buf = [0u8; 128];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev1 = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!((ev1.object_id, ev1.opcode), (91, 0));
+        assert_eq!(u32::from_ne_bytes(ev1.payload[4..8].try_into().unwrap()), 800);
+        assert_eq!(u32::from_ne_bytes(ev1.payload[8..12].try_into().unwrap()), 600);
+        let ev2 = WaylandMessage::parse(&buf[ev1.size..n]).unwrap();
+        assert_eq!((ev2.object_id, ev2.opcode), (91, 6)); // buffer_done
+
+        // copy(buffer=99)
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(91, 0, &99u32.to_ne_bytes()))
+                    .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(state.pending_screencopy.len(), 1);
+        assert_eq!(state.pending_screencopy[0].1, 99);
+
+        // show_window_menu(seat=1, serial=10, x=20, y=30)
+        let mut sm = Vec::new();
+        sm.extend_from_slice(&1u32.to_ne_bytes());
+        sm.extend_from_slice(&10u32.to_ne_bytes());
+        sm.extend_from_slice(&20i32.to_ne_bytes());
+        sm.extend_from_slice(&30i32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    22,
+                    XDG_TOPLEVEL_SHOW_WINDOW_MENU_OPCODE,
+                    &sm,
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert!(wm.window_menu.is_some());
+        assert_eq!(wm.window_menu.unwrap().0, win_id);
     }
 }

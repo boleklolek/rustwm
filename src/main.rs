@@ -35,7 +35,7 @@ use protocol::seat::{
 };
 use protocol::xdg::{send_toplevel_close, send_toplevel_configure, send_toplevel_configure_states};
 use script_bridge::{NoopScriptRuntime, RustrixRuntime, ScriptRuntime, WmEvent, dispatch_events};
-use wire::{WaylandMessage, recv_msg};
+use wire::{WaylandMessage, recv_msg, send_msg};
 use wm::{ClickEffect, HitTarget, SnapSide, WindowManager, WmAction};
 
 fn spawn_wayland_app(cmd: &str, socket_name: &str) {
@@ -1048,6 +1048,70 @@ fn main() -> io::Result<()> {
                 }
             }
             prev_cursor = (cursor_x, cursor_y);
+        }
+
+        // Procesar capturas de pantalla pendientes (zwlr_screencopy_frame_v1)
+        let has_screencopy = clients.values().any(|c| !c.pending_screencopy.is_empty());
+        if has_screencopy {
+            let theme = script_runtime.theme();
+            render_frame(&mut fb, &wm, &clients, &last_clock, &theme);
+            let sc_cids: Vec<u64> = clients
+                .iter()
+                .filter(|(_, c)| !c.pending_screencopy.is_empty())
+                .map(|(&cid, _)| cid)
+                .collect();
+            for cid in sc_cids {
+                let Some(client) = clients.get_mut(&cid) else {
+                    continue;
+                };
+                let requests = std::mem::take(&mut client.pending_screencopy);
+                let Some(stream) = streams.get(&cid) else {
+                    continue;
+                };
+                for (frame_id, buffer_id, (rx, ry, rw, rh)) in requests {
+                    let copied = if !wm.session_locked
+                        && let Some((shm_buf, dst)) = client.shm.buffer_pixels_mut(buffer_id)
+                    {
+                        let copy_w = (rw as u32).min(shm_buf.width).min(fb.width.saturating_sub(rx as u32));
+                        let copy_h = (rh as u32).min(shm_buf.height).min(fb.height.saturating_sub(ry as u32));
+                        let dst_stride = shm_buf.stride as usize;
+                        for row in 0..copy_h as usize {
+                            let src_y = ry as usize + row;
+                            let src_start = src_y * fb.width as usize + rx as usize;
+                            let dst_row_start = row * dst_stride;
+                            for col in 0..copy_w as usize {
+                                let px = fb.pixels[src_start + col].to_ne_bytes();
+                                let off = dst_row_start + col * 4;
+                                if off + 4 <= dst.len() {
+                                    dst[off..off + 4].copy_from_slice(&px);
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if copied {
+                        // flags(0) + ready(tv_sec_hi=0, tv_sec_lo=0, tv_nsec=0)
+                        let _ = send_msg(
+                            stream,
+                            &WaylandMessage::serialize(frame_id, 1, &0u32.to_ne_bytes()),
+                            &[],
+                        );
+                        let _ = send_msg(
+                            stream,
+                            &WaylandMessage::serialize(frame_id, 2, &[0u8; 12]),
+                            &[],
+                        );
+                    } else {
+                        let _ = send_msg(
+                            stream,
+                            &WaylandMessage::serialize(frame_id, 3, &[]),
+                            &[],
+                        );
+                    }
+                }
+            }
         }
     }
 

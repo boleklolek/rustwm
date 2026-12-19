@@ -27,10 +27,10 @@ Este documento detalla los hitos completados, el trabajo en curso y las metas fu
 
 ## Fase 3 — Compatibilidad de Escritorio Real (Próximo)
 
-- [ ] **Captura de pantalla y grabación:** Implementar `zwlr_screencopy_manager_v1` o `ext_image_copy_capture_v1` para herramientas como `grim` / `wf-recorder`.
+- [x] **Captura de pantalla y grabación:** Implementar `zwlr_screencopy_manager_v1` o `ext_image_copy_capture_v1` para herramientas como `grim` / `wf-recorder`.
 - [x] **Bloqueo de sesión:** Implementar `ext_session_lock_v1` para integrarse con `swaylock` / bloqueadores Wayland.
 - [x] **Formas de cursor del sistema:** Implementar `wp_cursor_shape_manager_v1` para cursores nativos consistentes en GTK4/Qt6/Chromium.
-- [ ] **Menú de ventana (`xdg_toplevel::show_window_menu`):** Renderizar menú contextual SSD (minimizar, maximizar, mover a workspace, cerrar).
+- [x] **Menú de ventana (`xdg_toplevel::show_window_menu`):** Renderizar menú contextual SSD (minimizar, maximizar, mover a workspace, cerrar).
 - [ ] **Validación con clientes pesados:** Suite de pruebas de humo con Foot, Alacritty, Firefox, Chromium, GTK4 y Qt6 en sesión DRM real.
 
 ## Fase 4 — Ecosistema y Multi-Monitor (Mediano Plazo)

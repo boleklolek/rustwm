@@ -400,6 +400,14 @@ pub fn render_frame(
     if !has_fullscreen {
         render_taskbar(fb, wm, clock_text, theme.taskbar_bg);
     }
+
+    if let Some((_win_id, mx, my)) = wm.window_menu {
+        fb.fill_rect(mx, my, 110, 72, 0xFFD0_D0D0);
+        fb.draw_bevel_rect(mx, my, 110, 72, true);
+        for (idx, label) in ["Minimizar", "Maximizar", "Cerrar"].iter().enumerate() {
+            draw_text_5x7(fb, mx + 8, my + 8 + (idx as i32) * 22, label, 0xFF10_1010);
+        }
+    }
 }
 
 /// Dibuja el cursor del cliente si definió `wl_pointer::set_cursor`, o la flecha por defecto.
