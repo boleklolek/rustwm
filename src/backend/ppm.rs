@@ -297,42 +297,46 @@ pub fn render_frame(
         }
 
         let focused = wm.focused_window == Some(win.id);
-        let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-            maximized_window_rect(fb.width as i32, fb.height as i32)
+        let (client_x, client_y, cw, ch) = if win.state == WindowState::Fullscreen {
+            (0, 0, fb.width as i32, fb.height as i32)
         } else {
-            (win.x, win.y, win.width as i32, win.height as i32)
+            let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
+                maximized_window_rect(fb.width as i32, fb.height as i32)
+            } else {
+                (win.x, win.y, win.width as i32, win.height as i32)
+            };
+
+            let frame_w = cw + BORDER_WIDTH * 2;
+            let frame_h = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
+
+            // Marco exterior
+            fb.fill_rect(wx, wy, frame_w, frame_h, 0xFFC0_C0C0);
+            fb.draw_bevel_rect(wx, wy, frame_w, frame_h, true);
+
+            // Barra de título
+            let tb_x = wx + BORDER_WIDTH;
+            let tb_y = wy + BORDER_WIDTH;
+            let tb_color = if focused {
+                theme.titlebar_active
+            } else {
+                theme.titlebar_inactive
+            };
+            fb.fill_rect(tb_x, tb_y, cw, TITLEBAR_HEIGHT, tb_color);
+            draw_text_5x7(fb, tb_x + 6, tb_y + 7, &win.title, 0xFFFF_FFFF);
+
+            // Botones de ventana: minimizar, maximizar, cerrar (derecha)
+            let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
+
+            for (bx, sym) in [(min_x, "_"), (max_x, "O"), (close_x, "X")] {
+                fb.fill_rect(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
+                fb.draw_bevel_rect(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, true);
+                draw_text_5x7(fb, bx + 5, btn_y + 5, sym, 0xFF10_1010);
+            }
+
+            (wx + BORDER_WIDTH, wy + BORDER_WIDTH + TITLEBAR_HEIGHT, cw, ch)
         };
-
-        let frame_w = cw + BORDER_WIDTH * 2;
-        let frame_h = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
-
-        // Marco exterior
-        fb.fill_rect(wx, wy, frame_w, frame_h, 0xFFC0_C0C0);
-        fb.draw_bevel_rect(wx, wy, frame_w, frame_h, true);
-
-        // Barra de título
-        let tb_x = wx + BORDER_WIDTH;
-        let tb_y = wy + BORDER_WIDTH;
-        let tb_color = if focused {
-            theme.titlebar_active
-        } else {
-            theme.titlebar_inactive
-        };
-        fb.fill_rect(tb_x, tb_y, cw, TITLEBAR_HEIGHT, tb_color);
-        draw_text_5x7(fb, tb_x + 6, tb_y + 7, &win.title, 0xFFFF_FFFF);
-
-        // Botones de ventana: minimizar, maximizar, cerrar (derecha)
-        let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
-
-        for (bx, sym) in [(min_x, "_"), (max_x, "O"), (close_x, "X")] {
-            fb.fill_rect(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
-            fb.draw_bevel_rect(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, true);
-            draw_text_5x7(fb, bx + 5, btn_y + 5, sym, 0xFF10_1010);
-        }
 
         // Área cliente
-        let client_x = wx + BORDER_WIDTH;
-        let client_y = wy + BORDER_WIDTH + TITLEBAR_HEIGHT;
         fb.fill_rect(client_x, client_y, cw, ch, 0xFF1E_1E1E);
 
         if let Some(buf_id) = win.buffer_id
@@ -370,7 +374,13 @@ pub fn render_frame(
         }
     }
 
-    render_taskbar(fb, wm, clock_text, theme.taskbar_bg);
+    let has_fullscreen = wm
+        .windows
+        .iter()
+        .any(|w| w.workspace == wm.active_workspace && w.state == WindowState::Fullscreen);
+    if !has_fullscreen {
+        render_taskbar(fb, wm, clock_text, theme.taskbar_bg);
+    }
 }
 
 /// Dibuja el cursor del cliente si definió `wl_pointer::set_cursor`, o la flecha por defecto.

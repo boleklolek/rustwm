@@ -20,12 +20,19 @@ pub const RESIZE_BOTTOM: u8 = 2;
 pub const RESIZE_LEFT: u8 = 4;
 pub const RESIZE_RIGHT: u8 = 8;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapSide {
+    Left,
+    Right,
+}
+
 /// Estado de visualización de una ventana gestionada.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowState {
     Normal,
     Maximized,
     Minimized,
+    Fullscreen,
 }
 
 /// Ventana registrada en el compositor (respaldada por `wl_surface` + `xdg_toplevel`).
@@ -47,6 +54,10 @@ pub struct Window {
     pub state: WindowState,
     pub workspace: usize,
     pub committed: bool,
+    pub min_width: u32,
+    pub min_height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
 }
 
 /// Acciones de alto nivel sobre el WM (invocables por UI o scripts `rustrix`).
@@ -95,6 +106,8 @@ pub struct WindowManager {
     pub menu_open: bool,
     pub pending_events: Vec<WmEvent>,
     pub pending_spawns: Vec<String>,
+    pub pending_configures: Vec<(u64, u32, u32, i32, i32, bool, bool)>,
+    pub pending_interactive_drag: Option<(u32, Option<u8>)>,
     pub exit_requested: bool,
     pub screen_w: i32,
     pub screen_h: i32,
@@ -110,6 +123,8 @@ impl Default for WindowManager {
             menu_open: false,
             pending_events: Vec::new(),
             pending_spawns: Vec::new(),
+            pending_configures: Vec::new(),
+            pending_interactive_drag: None,
             exit_requested: false,
             screen_w: 1024,
             screen_h: 768,
@@ -129,6 +144,75 @@ impl WindowManager {
 
     pub fn drain_spawns(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_spawns)
+    }
+
+    pub fn drain_configures(&mut self) -> Vec<(u64, u32, u32, i32, i32, bool, bool)> {
+        std::mem::take(&mut self.pending_configures)
+    }
+
+    pub fn take_interactive_drag(&mut self) -> Option<(u32, Option<u8>)> {
+        self.pending_interactive_drag.take()
+    }
+
+    /// Ajusta la ventana enfocada a la mitad izquierda o derecha del área de trabajo.
+    pub fn snap_focused_window(&mut self, side: SnapSide) {
+        let Some(fid) = self.focused_window else {
+            return;
+        };
+        let (mx, my, mw, mh) = maximized_window_rect(self.screen_w, self.screen_h);
+        let half_w = ((mw - BORDER_WIDTH * 2) / 2).max(160);
+        let target_x = match side {
+            SnapSide::Left => mx,
+            SnapSide::Right => mx + mw - half_w,
+        };
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == fid) {
+            win.state = WindowState::Normal;
+            win.x = target_x;
+            win.y = my;
+            win.width = half_w as u32;
+            win.height = mh as u32;
+            self.pending_configures.push((
+                win.client_id,
+                win.xdg_surface_id,
+                win.toplevel_id,
+                half_w,
+                mh,
+                false,
+                false,
+            ));
+        }
+    }
+
+    /// Alterna maximizado en la ventana enfocada y encola el `configure`.
+    pub fn toggle_maximize_focused(&mut self) {
+        let Some(fid) = self.focused_window else {
+            return;
+        };
+        if let Some(win) = self.windows.iter().find(|w| w.id == fid) {
+            let next = if win.state == WindowState::Maximized {
+                WindowState::Normal
+            } else {
+                WindowState::Maximized
+            };
+            let (cid, tid) = (win.client_id, win.toplevel_id);
+            self.set_state_by_toplevel(cid, tid, next);
+        }
+    }
+
+    /// Alterna pantalla completa en la ventana enfocada y encola el `configure`.
+    pub fn toggle_fullscreen_focused(&mut self) {
+        let Some(fid) = self.focused_window else {
+            return;
+        };
+        if let Some(win) = self.windows.iter().find(|w| w.id == fid) {
+            let next = if win.state == WindowState::Fullscreen {
+                WindowState::Normal
+            } else {
+                WindowState::Fullscreen
+            };
+            let (cid, tid) = (win.client_id, win.toplevel_id);
+            self.set_state_by_toplevel(cid, tid, next);
+        }
     }
 
     /// Crea y enfoca una nueva ventana colocándola en cascada estilo stacking WM.
@@ -159,6 +243,10 @@ impl WindowManager {
             state: WindowState::Normal,
             workspace: self.active_workspace,
             committed: false,
+            min_width: 160,
+            min_height: 100,
+            max_width: 0,
+            max_height: 0,
         };
 
         self.windows.push(window);
@@ -294,12 +382,77 @@ impl WindowManager {
     }
 
     pub fn set_state_by_toplevel(&mut self, client_id: u64, toplevel_id: u32, state: WindowState) {
+        let screen_w = self.screen_w;
+        let screen_h = self.screen_h;
         if let Some(win) = self
             .windows
             .iter_mut()
             .find(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
         {
             win.state = state;
+            let (cw, ch, maximized, fullscreen) = match state {
+                WindowState::Fullscreen => (screen_w, screen_h, false, true),
+                WindowState::Maximized => {
+                    let (_, _, w, h) = maximized_window_rect(screen_w, screen_h);
+                    (w, h, true, false)
+                }
+                WindowState::Normal => (win.width as i32, win.height as i32, false, false),
+                WindowState::Minimized => return,
+            };
+            self.pending_configures.push((
+                win.client_id,
+                win.xdg_surface_id,
+                win.toplevel_id,
+                cw,
+                ch,
+                maximized,
+                fullscreen,
+            ));
+        }
+    }
+
+    pub fn set_size_limits_by_toplevel(
+        &mut self,
+        client_id: u64,
+        toplevel_id: u32,
+        min_w: i32,
+        min_h: i32,
+        max_w: i32,
+        max_h: i32,
+    ) {
+        if let Some(win) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+        {
+            if min_w >= 0 {
+                win.min_width = (min_w as u32).max(160);
+            }
+            if min_h >= 0 {
+                win.min_height = (min_h as u32).max(100);
+            }
+            if max_w >= 0 {
+                win.max_width = max_w as u32;
+            }
+            if max_h >= 0 {
+                win.max_height = max_h as u32;
+            }
+        }
+    }
+
+    pub fn request_interactive_drag_by_toplevel(
+        &mut self,
+        client_id: u64,
+        toplevel_id: u32,
+        edges: Option<u8>,
+    ) {
+        if let Some(win) = self
+            .windows
+            .iter()
+            .find(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+            && win.state == WindowState::Normal
+        {
+            self.pending_interactive_drag = Some((win.id, edges));
         }
     }
 
@@ -393,8 +546,16 @@ impl WindowManager {
             }
             WmAction::Resize { id, width, height } => {
                 if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
-                    win.width = width.max(160);
-                    win.height = height.max(100);
+                    let mut w = width.max(win.min_width);
+                    let mut h = height.max(win.min_height);
+                    if win.max_width > 0 {
+                        w = w.min(win.max_width.max(win.min_width));
+                    }
+                    if win.max_height > 0 {
+                        h = h.min(win.max_height.max(win.min_height));
+                    }
+                    win.width = w;
+                    win.height = h;
                 }
             }
             WmAction::SwitchWorkspace(ws) => {
@@ -434,6 +595,20 @@ impl WindowManager {
             {
                 let idx = ((y - menu_y) / 24).clamp(0, 3) as usize;
                 return Some(HitTarget::MenuItem(idx));
+            }
+        }
+
+        // Ventanas en pantalla completa cubren toda la pantalla (incluida la taskbar).
+        for win in self.windows.iter().rev() {
+            if win.workspace == self.active_workspace && win.state == WindowState::Fullscreen {
+                if x >= 0 && x < screen_w && y >= 0 && y < screen_h {
+                    return Some(HitTarget::ClientArea {
+                        id: win.id,
+                        surface_x: x,
+                        surface_y: y,
+                    });
+                }
+                break;
             }
         }
 
@@ -788,5 +963,31 @@ mod tests {
         assert_eq!(wm.focused_window, Some(w1));
         wm.cycle_focus();
         assert_eq!(wm.focused_window, Some(w2));
+    }
+
+    #[test]
+    fn snap_and_toggle_maximize_fullscreen_queue_configures() {
+        let mut wm = WindowManager::default();
+        wm.set_screen_size(1280, 720);
+        let _w1 = wm.create_window(1, 10, 15, 20);
+
+        wm.snap_focused_window(SnapSide::Left);
+        assert_eq!(wm.windows[0].x, 0);
+        assert_eq!(wm.windows[0].y, 0);
+        assert_eq!(wm.windows[0].width, 634);
+        assert_eq!(wm.drain_configures().len(), 1);
+
+        wm.snap_focused_window(SnapSide::Right);
+        assert_eq!(wm.windows[0].x, 640);
+        assert_eq!(wm.windows[0].width, 634);
+        assert_eq!(wm.drain_configures().len(), 1);
+
+        wm.toggle_maximize_focused();
+        assert_eq!(wm.windows[0].state, WindowState::Maximized);
+        assert_eq!(wm.drain_configures().len(), 1);
+
+        wm.toggle_fullscreen_focused();
+        assert_eq!(wm.windows[0].state, WindowState::Fullscreen);
+        assert_eq!(wm.drain_configures().len(), 1);
     }
 }

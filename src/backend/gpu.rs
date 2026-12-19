@@ -936,31 +936,34 @@ impl GpuRenderer {
                 continue;
             }
             let focused = wm.focused_window == Some(win.id);
-            let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
-                maximized_window_rect(self.width as i32, self.height as i32)
+            let (client_x, client_y, cw, ch) = if win.state == WindowState::Fullscreen {
+                (0, 0, self.width as i32, self.height as i32)
             } else {
-                (win.x, win.y, win.width as i32, win.height as i32)
-            };
-            let fw = cw + BORDER_WIDTH * 2;
-            let fh = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
+                let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
+                    maximized_window_rect(self.width as i32, self.height as i32)
+                } else {
+                    (win.x, win.y, win.width as i32, win.height as i32)
+                };
+                let fw = cw + BORDER_WIDTH * 2;
+                let fh = ch + TITLEBAR_HEIGHT + BORDER_WIDTH * 2;
 
-            // Marco SSD + barra de título + botones
-            self.draw_rect_solid(wx, wy, fw, fh, 0xFFC0_C0C0);
-            let tb_x = wx + BORDER_WIDTH;
-            let tb_y = wy + BORDER_WIDTH;
-            let tb_color = if focused {
-                theme.titlebar_active
-            } else {
-                theme.titlebar_inactive
-            };
-            self.draw_rect_solid(tb_x, tb_y, cw, TITLEBAR_HEIGHT, tb_color);
-            let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
-            for bx in [min_x, max_x, close_x] {
-                self.draw_rect_solid(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
-            }
+                // Marco SSD + barra de título + botones
+                self.draw_rect_solid(wx, wy, fw, fh, 0xFFC0_C0C0);
+                let tb_x = wx + BORDER_WIDTH;
+                let tb_y = wy + BORDER_WIDTH;
+                let tb_color = if focused {
+                    theme.titlebar_active
+                } else {
+                    theme.titlebar_inactive
+                };
+                self.draw_rect_solid(tb_x, tb_y, cw, TITLEBAR_HEIGHT, tb_color);
+                let (min_x, max_x, close_x, btn_y) = titlebar_buttons_x(tb_x, tb_y, cw);
+                for bx in [min_x, max_x, close_x] {
+                    self.draw_rect_solid(bx, btn_y, WIN_BTN_SIZE, WIN_BTN_SIZE, 0xFFC0_C0C0);
+                }
 
-            let client_x = wx + BORDER_WIDTH;
-            let client_y = wy + BORDER_WIDTH + TITLEBAR_HEIGHT;
+                (wx + BORDER_WIDTH, wy + BORDER_WIDTH + TITLEBAR_HEIGHT, cw, ch)
+            };
             self.draw_rect_solid(client_x, client_y, cw, ch, 0xFF1E_1E1E);
 
             if let Some(buf_id) = win.buffer_id
@@ -991,32 +994,38 @@ impl GpuRenderer {
             }
         }
 
-        // Renderizar taskbar en `ui_fb` (solo franja inferior) y subir como textura GPU
-        render_taskbar(ui_fb, wm, clock_text, theme.taskbar_bg);
-        let tb_y = (ui_fb.height as i32 - TASKBAR_HEIGHT).max(0) as usize;
-        let row_start = tb_y * ui_fb.width as usize;
-        if row_start < ui_fb.pixels.len() {
-            unsafe {
-                (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
-                (self.fn_gl_tex_image_2d)(
-                    GL_TEXTURE_2D,
+        let has_fullscreen = wm
+            .windows
+            .iter()
+            .any(|w| w.workspace == wm.active_workspace && w.state == WindowState::Fullscreen);
+        if !has_fullscreen {
+            // Renderizar taskbar en `ui_fb` (solo franja inferior) y subir como textura GPU
+            render_taskbar(ui_fb, wm, clock_text, theme.taskbar_bg);
+            let tb_y = (ui_fb.height as i32 - TASKBAR_HEIGHT).max(0) as usize;
+            let row_start = tb_y * ui_fb.width as usize;
+            if row_start < ui_fb.pixels.len() {
+                unsafe {
+                    (self.fn_gl_bind_texture)(GL_TEXTURE_2D, self.texture);
+                    (self.fn_gl_tex_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        GL_RGBA as i32,
+                        ui_fb.width as i32,
+                        TASKBAR_HEIGHT,
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        ui_fb.pixels[row_start..].as_ptr().cast::<c_void>(),
+                    );
+                }
+                self.draw_rect_tex(
+                    self.texture,
                     0,
-                    GL_RGBA as i32,
+                    tb_y as i32,
                     ui_fb.width as i32,
                     TASKBAR_HEIGHT,
-                    0,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    ui_fb.pixels[row_start..].as_ptr().cast::<c_void>(),
                 );
             }
-            self.draw_rect_tex(
-                self.texture,
-                0,
-                tb_y as i32,
-                ui_fb.width as i32,
-                TASKBAR_HEIGHT,
-            );
         }
 
         if self.egl_surface.is_null() {

@@ -33,10 +33,10 @@ use protocol::seat::{
     send_keyboard_key, send_keyboard_modifiers, send_pointer_axis, send_pointer_button,
     send_pointer_enter, send_pointer_leave, send_pointer_motion,
 };
-use protocol::xdg::{send_toplevel_close, send_toplevel_configure};
+use protocol::xdg::{send_toplevel_close, send_toplevel_configure, send_toplevel_configure_states};
 use script_bridge::{NoopScriptRuntime, RustrixRuntime, ScriptRuntime, WmEvent, dispatch_events};
 use wire::{WaylandMessage, recv_msg};
-use wm::{ClickEffect, HitTarget, WindowManager, WmAction};
+use wm::{ClickEffect, HitTarget, SnapSide, WindowManager, WmAction};
 
 fn spawn_wayland_app(cmd: &str, socket_name: &str) {
     let candidates: &[&str] = match cmd {
@@ -384,6 +384,7 @@ fn main() -> io::Result<()> {
 
     let mut recv_buf = [0u8; 4096];
     let mut last_clock = current_clock_hhmm();
+    let mut last_activity_ms: u32 = 0;
     let mut prev_cursor = (cursor_x, cursor_y);
 
     if let Some(drm) = drm_output.as_mut() {
@@ -566,6 +567,9 @@ fn main() -> io::Result<()> {
                         }
                         (_, other) => coalesced.push(other),
                     }
+                }
+                if !coalesced.is_empty() {
+                    last_activity_ms = time_ms;
                 }
                 for act in coalesced {
                     match act {
@@ -807,6 +811,26 @@ fn main() -> io::Result<()> {
                                     wm.menu_open = !wm.menu_open;
                                     add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
                                 }
+                                105 if pressed && alt_down => {
+                                    // Alt+Left ajusta la ventana a la mitad izquierda
+                                    wm.snap_focused_window(SnapSide::Left);
+                                    add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                                }
+                                106 if pressed && alt_down => {
+                                    // Alt+Right ajusta la ventana a la mitad derecha
+                                    wm.snap_focused_window(SnapSide::Right);
+                                    add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                                }
+                                103 if pressed && alt_down => {
+                                    // Alt+Up alterna maximizado
+                                    wm.toggle_maximize_focused();
+                                    add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                                }
+                                87 if pressed && alt_down => {
+                                    // Alt+F11 alterna pantalla completa
+                                    wm.toggle_fullscreen_focused();
+                                    add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+                                }
                                 2..=5 if pressed && alt_down => {
                                     let ws = (keycode - 2) as usize;
                                     if shift_down
@@ -886,6 +910,60 @@ fn main() -> io::Result<()> {
             }
             if wm.remove_client(cid) {
                 add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+            }
+        }
+
+        for (cid, xdg_surface_id, toplevel_id, w, h, maximized, fullscreen) in wm.drain_configures() {
+            if let (Some(stream), Some(client)) = (streams.get(&cid), clients.get_mut(&cid)) {
+                let serial = client.xdg.next_serial();
+                let _ = send_toplevel_configure_states(
+                    stream,
+                    xdg_surface_id,
+                    toplevel_id,
+                    serial,
+                    w,
+                    h,
+                    maximized,
+                    fullscreen,
+                );
+                add_damage(&mut frame_damage, DirtyRect::full(fb_w, fb_h));
+            }
+        }
+        if let Some((drag_win_id, edges_opt)) = wm.take_interactive_drag()
+            && let Some(win) = wm.windows.iter().find(|w| w.id == drag_win_id)
+        {
+            dragging = Some(match edges_opt {
+                None => DragMode::Move {
+                    id: win.id,
+                    start_cx: cursor_x,
+                    start_cy: cursor_y,
+                    orig_x: win.x,
+                    orig_y: win.y,
+                },
+                Some(edges) => DragMode::Resize {
+                    id: win.id,
+                    edges,
+                    start_cx: cursor_x,
+                    start_cy: cursor_y,
+                    orig_x: win.x,
+                    orig_y: win.y,
+                    orig_w: win.width as i32,
+                    orig_h: win.height as i32,
+                    last_sent_w: win.width as i32,
+                    last_sent_h: win.height as i32,
+                    last_configure_ms: 0,
+                },
+            });
+        }
+
+        let idle_now_ms = start_time.elapsed().as_millis() as u32;
+        let idle_elapsed_ms = idle_now_ms.saturating_sub(last_activity_ms);
+        let idle_inhibited = clients.values().any(|c| !c.idle_inhibitors.is_empty());
+        for (&cid, client) in &mut clients {
+            if !client.idle_notifications.is_empty()
+                && let Some(stream) = streams.get(&cid)
+            {
+                let _ = client.update_idle_notifications(stream, idle_elapsed_ms, idle_inhibited);
             }
         }
 

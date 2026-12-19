@@ -38,13 +38,20 @@ pub const ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE: u32 = 2;
 pub const XDG_TOPLEVEL_DESTROY_OPCODE: u16 = 0;
 pub const XDG_TOPLEVEL_SET_TITLE_OPCODE: u16 = 2;
 pub const XDG_TOPLEVEL_SET_APP_ID_OPCODE: u16 = 3;
+pub const XDG_TOPLEVEL_MOVE_OPCODE: u16 = 5;
+pub const XDG_TOPLEVEL_RESIZE_OPCODE: u16 = 6;
+pub const XDG_TOPLEVEL_SET_MAX_SIZE_OPCODE: u16 = 7;
+pub const XDG_TOPLEVEL_SET_MIN_SIZE_OPCODE: u16 = 8;
 pub const XDG_TOPLEVEL_SET_MAXIMIZED_OPCODE: u16 = 9;
 pub const XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE: u16 = 10;
-pub const XDG_TOPLEVEL_SET_MINIMIZED_OPCODE: u16 = 12;
+pub const XDG_TOPLEVEL_SET_FULLSCREEN_OPCODE: u16 = 11;
+pub const XDG_TOPLEVEL_UNSET_FULLSCREEN_OPCODE: u16 = 12;
+pub const XDG_TOPLEVEL_SET_MINIMIZED_OPCODE: u16 = 13;
 
 pub const XDG_TOPLEVEL_CONFIGURE_EVENT: u16 = 0;
 pub const XDG_TOPLEVEL_CLOSE_EVENT: u16 = 1;
 pub const XDG_TOPLEVEL_STATE_MAXIMIZED: u32 = 1;
+pub const XDG_TOPLEVEL_STATE_FULLSCREEN: u32 = 2;
 pub const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
 
 #[allow(dead_code)]
@@ -165,6 +172,30 @@ pub fn send_toplevel_configure(
     height: i32,
     maximized: bool,
 ) -> io::Result<()> {
+    send_toplevel_configure_states(
+        stream,
+        xdg_surface_id,
+        toplevel_id,
+        serial,
+        width,
+        height,
+        maximized,
+        false,
+    )
+}
+
+/// Envía `xdg_toplevel::configure(width, height, states)` con soporte explícito de `maximized` y `fullscreen`.
+#[allow(clippy::too_many_arguments)]
+pub fn send_toplevel_configure_states(
+    stream: &UnixStream,
+    xdg_surface_id: u32,
+    toplevel_id: u32,
+    serial: u32,
+    width: i32,
+    height: i32,
+    maximized: bool,
+    fullscreen: bool,
+) -> io::Result<()> {
     let mut toplevel_payload = Vec::new();
     toplevel_payload.extend_from_slice(&width.to_ne_bytes());
     toplevel_payload.extend_from_slice(&height.to_ne_bytes());
@@ -172,6 +203,9 @@ pub fn send_toplevel_configure(
     let mut states = vec![XDG_TOPLEVEL_STATE_ACTIVATED];
     if maximized {
         states.push(XDG_TOPLEVEL_STATE_MAXIMIZED);
+    }
+    if fullscreen {
+        states.push(XDG_TOPLEVEL_STATE_FULLSCREEN);
     }
     let state_bytes_len = (states.len() * 4) as u32;
     toplevel_payload.extend_from_slice(&state_bytes_len.to_ne_bytes());

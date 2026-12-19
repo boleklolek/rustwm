@@ -52,10 +52,13 @@ use xdg::{
     XDG_POSITIONER_SET_ANCHOR_RECT_OPCODE, XDG_POSITIONER_SET_OFFSET_OPCODE,
     XDG_POSITIONER_SET_SIZE_OPCODE, XDG_SURFACE_ACK_CONFIGURE_OPCODE, XDG_SURFACE_DESTROY_OPCODE,
     XDG_SURFACE_GET_POPUP_OPCODE, XDG_SURFACE_GET_TOPLEVEL_OPCODE,
-    XDG_SURFACE_SET_WINDOW_GEOMETRY_OPCODE, XDG_TOPLEVEL_DESTROY_OPCODE,
-    XDG_TOPLEVEL_SET_APP_ID_OPCODE, XDG_TOPLEVEL_SET_MAXIMIZED_OPCODE,
-    XDG_TOPLEVEL_SET_MINIMIZED_OPCODE, XDG_TOPLEVEL_SET_TITLE_OPCODE,
-    XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE, XDG_WM_BASE_CREATE_POSITIONER_OPCODE,
+    XDG_SURFACE_SET_WINDOW_GEOMETRY_OPCODE, XDG_TOPLEVEL_DESTROY_OPCODE, XDG_TOPLEVEL_MOVE_OPCODE,
+    XDG_TOPLEVEL_RESIZE_OPCODE, XDG_TOPLEVEL_SET_APP_ID_OPCODE,
+    XDG_TOPLEVEL_SET_FULLSCREEN_OPCODE, XDG_TOPLEVEL_SET_MAXIMIZED_OPCODE,
+    XDG_TOPLEVEL_SET_MAX_SIZE_OPCODE, XDG_TOPLEVEL_SET_MINIMIZED_OPCODE,
+    XDG_TOPLEVEL_SET_MIN_SIZE_OPCODE, XDG_TOPLEVEL_SET_TITLE_OPCODE,
+    XDG_TOPLEVEL_UNSET_FULLSCREEN_OPCODE, XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE,
+    XDG_WM_BASE_CREATE_POSITIONER_OPCODE,
     XDG_WM_BASE_DESTROY_OPCODE, XDG_WM_BASE_GET_XDG_SURFACE_OPCODE, XDG_WM_BASE_PONG_OPCODE,
     XdgPopupInfo, XdgPositionerInfo, XdgState, ZXDG_DECORATION_MANAGER_DESTROY_OPCODE,
     ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION_OPCODE,
@@ -103,6 +106,14 @@ pub enum ObjectKind {
     LinuxDmabuf,
     DmabufParams,
     DmabufBuffer,
+    Viewporter,
+    Viewport,
+    FractionalScaleManager,
+    FractionalScale,
+    IdleNotifier,
+    IdleNotification,
+    IdleInhibitManager,
+    IdleInhibitor,
 }
 
 /// Estado por cliente conectado al compositor.
@@ -115,6 +126,9 @@ pub struct ClientState {
     pub shm: ShmState,
     pub dmabuf_params: HashMap<u32, DmabufParams>,
     pub dmabuf_buffers: HashMap<u32, DmabufBuffer>,
+    pub viewport_surfaces: HashMap<u32, u32>,
+    pub idle_notifications: HashMap<u32, (u32, bool)>,
+    pub idle_inhibitors: std::collections::HashSet<u32>,
     pub surfaces: SurfaceStore,
     pub xdg: XdgState,
     pub pointer_ids: Vec<u32>,
@@ -147,6 +161,9 @@ impl ClientState {
             shm: ShmState::default(),
             dmabuf_params: HashMap::new(),
             dmabuf_buffers: HashMap::new(),
+            viewport_surfaces: HashMap::new(),
+            idle_notifications: HashMap::new(),
+            idle_inhibitors: std::collections::HashSet::new(),
             surfaces: SurfaceStore::default(),
             xdg: XdgState::default(),
             pointer_ids: Vec::new(),
@@ -298,6 +315,103 @@ impl ClientState {
                 }
                 Ok(())
             }
+            ObjectKind::Viewporter => {
+                match msg.opcode {
+                    0 => {
+                        self.objects.remove(&msg.object_id);
+                    }
+                    1 if msg.payload.len() >= 8 => {
+                        let new_id = read_u32(&msg.payload, 0)?;
+                        let surface_id = read_u32(&msg.payload, 4)?;
+                        self.objects.insert(new_id, ObjectKind::Viewport);
+                        self.viewport_surfaces.insert(new_id, surface_id);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            ObjectKind::Viewport => {
+                match msg.opcode {
+                    0 => {
+                        self.viewport_surfaces.remove(&msg.object_id);
+                        self.objects.remove(&msg.object_id);
+                    }
+                    2 if msg.payload.len() >= 8 => {
+                        let w = read_i32(&msg.payload, 0)?;
+                        let h = read_i32(&msg.payload, 4)?;
+                        if let Some(&surface_id) = self.viewport_surfaces.get(&msg.object_id) {
+                            self.surfaces.set_viewport_destination(surface_id, w, h);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            ObjectKind::FractionalScaleManager => {
+                match msg.opcode {
+                    0 => {
+                        self.objects.remove(&msg.object_id);
+                    }
+                    1 if msg.payload.len() >= 8 => {
+                        let new_id = read_u32(&msg.payload, 0)?;
+                        self.objects.insert(new_id, ObjectKind::FractionalScale);
+                        // preferred_scale(scale=120 => 1.0x)
+                        let ev = WaylandMessage::serialize(new_id, 0, &120u32.to_ne_bytes());
+                        send_msg(stream, &ev, &[])?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            ObjectKind::FractionalScale => {
+                if msg.opcode == 0 {
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::IdleNotifier => {
+                match msg.opcode {
+                    0 => {
+                        self.objects.remove(&msg.object_id);
+                    }
+                    1 if msg.payload.len() >= 12 => {
+                        let new_id = read_u32(&msg.payload, 0)?;
+                        let timeout_ms = read_u32(&msg.payload, 4)?;
+                        self.objects.insert(new_id, ObjectKind::IdleNotification);
+                        self.idle_notifications.insert(new_id, (timeout_ms, false));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            ObjectKind::IdleNotification => {
+                if msg.opcode == 0 {
+                    self.idle_notifications.remove(&msg.object_id);
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
+            ObjectKind::IdleInhibitManager => {
+                match msg.opcode {
+                    0 => {
+                        self.objects.remove(&msg.object_id);
+                    }
+                    1 if msg.payload.len() >= 8 => {
+                        let new_id = read_u32(&msg.payload, 0)?;
+                        self.objects.insert(new_id, ObjectKind::IdleInhibitor);
+                        self.idle_inhibitors.insert(new_id);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            ObjectKind::IdleInhibitor => {
+                if msg.opcode == 0 {
+                    self.idle_inhibitors.remove(&msg.object_id);
+                    self.objects.remove(&msg.object_id);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -327,6 +441,22 @@ impl ClientState {
                 )?;
                 announce_global(stream, new_registry_id, 8, "wl_subcompositor", 1)?;
                 announce_global(stream, new_registry_id, 9, "zwp_linux_dmabuf_v1", 3)?;
+                announce_global(stream, new_registry_id, 10, "wp_viewporter", 1)?;
+                announce_global(
+                    stream,
+                    new_registry_id,
+                    11,
+                    "wp_fractional_scale_manager_v1",
+                    1,
+                )?;
+                announce_global(stream, new_registry_id, 12, "ext_idle_notifier_v1", 1)?;
+                announce_global(
+                    stream,
+                    new_registry_id,
+                    13,
+                    "zwp_idle_inhibit_manager_v1",
+                    1,
+                )?;
             }
             _ => {}
         }
@@ -360,6 +490,10 @@ impl ClientState {
             "zxdg_decoration_manager_v1" => ObjectKind::DecorationManager,
             "wl_subcompositor" => ObjectKind::Subcompositor,
             "zwp_linux_dmabuf_v1" => ObjectKind::LinuxDmabuf,
+            "wp_viewporter" => ObjectKind::Viewporter,
+            "wp_fractional_scale_manager_v1" => ObjectKind::FractionalScaleManager,
+            "ext_idle_notifier_v1" => ObjectKind::IdleNotifier,
+            "zwp_idle_inhibit_manager_v1" => ObjectKind::IdleInhibitManager,
             _ => return Ok(()),
         };
 
@@ -877,16 +1011,73 @@ impl ClientState {
                     wm.set_app_id(self.client_id, msg.object_id, app_id);
                 }
             }
+            XDG_TOPLEVEL_MOVE_OPCODE => {
+                wm.request_interactive_drag_by_toplevel(self.client_id, msg.object_id, None);
+            }
+            XDG_TOPLEVEL_RESIZE_OPCODE => {
+                if let Ok(edges) = read_u32(&msg.payload, 8) {
+                    let edge_mask = (edges & 0x0F) as u8;
+                    if edge_mask != 0 {
+                        wm.request_interactive_drag_by_toplevel(
+                            self.client_id,
+                            msg.object_id,
+                            Some(edge_mask),
+                        );
+                    }
+                }
+            }
+            XDG_TOPLEVEL_SET_MAX_SIZE_OPCODE => {
+                if let (Ok(w), Ok(h)) = (read_i32(&msg.payload, 0), read_i32(&msg.payload, 4)) {
+                    wm.set_size_limits_by_toplevel(self.client_id, msg.object_id, -1, -1, w, h);
+                }
+            }
+            XDG_TOPLEVEL_SET_MIN_SIZE_OPCODE => {
+                if let (Ok(w), Ok(h)) = (read_i32(&msg.payload, 0), read_i32(&msg.payload, 4)) {
+                    wm.set_size_limits_by_toplevel(self.client_id, msg.object_id, w, h, -1, -1);
+                }
+            }
             XDG_TOPLEVEL_SET_MAXIMIZED_OPCODE => {
                 wm.set_state_by_toplevel(self.client_id, msg.object_id, WindowState::Maximized);
             }
             XDG_TOPLEVEL_UNSET_MAXIMIZED_OPCODE => {
                 wm.set_state_by_toplevel(self.client_id, msg.object_id, WindowState::Normal);
             }
+            XDG_TOPLEVEL_SET_FULLSCREEN_OPCODE => {
+                wm.set_state_by_toplevel(self.client_id, msg.object_id, WindowState::Fullscreen);
+                self.dirty = true;
+            }
+            XDG_TOPLEVEL_UNSET_FULLSCREEN_OPCODE => {
+                wm.set_state_by_toplevel(self.client_id, msg.object_id, WindowState::Normal);
+                self.dirty = true;
+            }
             XDG_TOPLEVEL_SET_MINIMIZED_OPCODE => {
                 wm.set_state_by_toplevel(self.client_id, msg.object_id, WindowState::Minimized);
+                self.dirty = true;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Evalúa notificaciones de inactividad (`ext_idle_notification_v1`) según `idle_elapsed_ms`.
+    pub fn update_idle_notifications(
+        &mut self,
+        stream: &UnixStream,
+        idle_elapsed_ms: u32,
+        inhibited: bool,
+    ) -> io::Result<()> {
+        let effective_elapsed = if inhibited { 0 } else { idle_elapsed_ms };
+        for (&notif_id, (timeout_ms, is_idled)) in &mut self.idle_notifications {
+            let should_idle = effective_elapsed >= *timeout_ms;
+            if should_idle && !*is_idled {
+                let ev = WaylandMessage::serialize(notif_id, 0, &[]);
+                send_msg(stream, &ev, &[])?;
+                *is_idled = true;
+            } else if !should_idle && *is_idled {
+                let ev = WaylandMessage::serialize(notif_id, 1, &[]);
+                send_msg(stream, &ev, &[])?;
+                *is_idled = false;
+            }
         }
         Ok(())
     }
@@ -964,7 +1155,7 @@ mod tests {
         state.handle_message(&server_sock, &bind_msg, &mut wm).unwrap();
         assert_eq!(state.objects.get(&3), Some(&ObjectKind::Shm));
 
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 2048];
         let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
         let mut cursor = 0;
         let mut formats = Vec::new();
@@ -1033,7 +1224,7 @@ mod tests {
         assert_eq!(wm.windows[0].client_id, 1);
         assert_eq!(wm.windows[0].surface_id, 20);
 
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 2048];
         let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
         assert!(n > 0);
     }
@@ -1452,5 +1643,224 @@ mod tests {
         assert_eq!(state.objects.get(&52), Some(&ObjectKind::DmabufBuffer));
         let buf = state.dmabuf_buffers.get(&52).unwrap();
         assert_eq!((buf.width, buf.height, buf.stride), (256, 128, 1024));
+    }
+
+    #[test]
+    fn xdg_toplevel_fullscreen_limits_and_interactive_drag() {
+        let (server_sock, _client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        wm.set_screen_size(1280, 720);
+
+        state.objects.insert(20, ObjectKind::Surface);
+        state.surfaces.create_surface(20);
+        state.objects.insert(21, ObjectKind::XdgSurface);
+        state.xdg.register_xdg_surface(21, 20);
+        state.objects.insert(22, ObjectKind::XdgToplevel);
+        state.xdg.attach_toplevel(21, 22);
+        let win_id = wm.create_window(1, 20, 21, 22);
+
+        // set_min_size(300, 200) y set_max_size(800, 600)
+        let mut min_p = Vec::new();
+        min_p.extend_from_slice(&300i32.to_ne_bytes());
+        min_p.extend_from_slice(&200i32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    22,
+                    XDG_TOPLEVEL_SET_MIN_SIZE_OPCODE,
+                    &min_p,
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        let mut max_p = Vec::new();
+        max_p.extend_from_slice(&800i32.to_ne_bytes());
+        max_p.extend_from_slice(&600i32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    22,
+                    XDG_TOPLEVEL_SET_MAX_SIZE_OPCODE,
+                    &max_p,
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        wm.apply_action(crate::wm::WmAction::Resize {
+            id: win_id,
+            width: 1000,
+            height: 150,
+        });
+        assert_eq!((wm.windows[0].width, wm.windows[0].height), (800, 200));
+
+        // interactive move (opcode 5)
+        let mut move_p = Vec::new();
+        move_p.extend_from_slice(&1u32.to_ne_bytes()); // seat
+        move_p.extend_from_slice(&99u32.to_ne_bytes()); // serial
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    22,
+                    XDG_TOPLEVEL_MOVE_OPCODE,
+                    &move_p,
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(wm.take_interactive_drag(), Some((win_id, None)));
+
+        // set_fullscreen (opcode 11) -> hit_test cubre toda la pantalla sin taskbar
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    22,
+                    XDG_TOPLEVEL_SET_FULLSCREEN_OPCODE,
+                    &0u32.to_ne_bytes(),
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(wm.windows[0].state, WindowState::Fullscreen);
+        assert_eq!(
+            wm.hit_test(10, 710, 1280, 720),
+            Some(crate::wm::HitTarget::ClientArea {
+                id: win_id,
+                surface_x: 10,
+                surface_y: 710,
+            })
+        );
+        let cfgs = wm.drain_configures();
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!((cfgs[0].3, cfgs[0].4, cfgs[0].5, cfgs[0].6), (1280, 720, false, true));
+
+        // unset_fullscreen (opcode 12) y set_minimized (opcode 13)
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    22,
+                    XDG_TOPLEVEL_UNSET_FULLSCREEN_OPCODE,
+                    &[],
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(wm.windows[0].state, WindowState::Normal);
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    22,
+                    XDG_TOPLEVEL_SET_MINIMIZED_OPCODE,
+                    &[],
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(wm.windows[0].state, WindowState::Minimized);
+    }
+
+    #[test]
+    fn viewporter_and_fractional_scale_emit_preferred_scale_and_dst() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        state.objects.insert(20, ObjectKind::Surface);
+        state.surfaces.create_surface(20);
+        state.objects.insert(60, ObjectKind::Viewporter);
+        state.objects.insert(61, ObjectKind::FractionalScaleManager);
+
+        let mut vp_p = Vec::new();
+        vp_p.extend_from_slice(&62u32.to_ne_bytes());
+        vp_p.extend_from_slice(&20u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(60, 1, &vp_p)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        let mut dst_p = Vec::new();
+        dst_p.extend_from_slice(&800i32.to_ne_bytes());
+        dst_p.extend_from_slice(&600i32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(62, 2, &dst_p)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(
+            state.surfaces.surfaces.get(&20).unwrap().viewport_dst,
+            Some((800, 600))
+        );
+
+        let mut fs_p = Vec::new();
+        fs_p.extend_from_slice(&63u32.to_ne_bytes());
+        fs_p.extend_from_slice(&20u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(61, 1, &fs_p)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!((ev.object_id, ev.opcode), (63, 0));
+        assert_eq!(u32::from_ne_bytes(ev.payload[0..4].try_into().unwrap()), 120);
+    }
+
+    #[test]
+    fn idle_notifier_and_inhibit_emit_idled_and_resumed() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        state.objects.insert(70, ObjectKind::IdleNotifier);
+        state.objects.insert(71, ObjectKind::IdleInhibitManager);
+
+        let mut p = Vec::new();
+        p.extend_from_slice(&72u32.to_ne_bytes()); // notification id
+        p.extend_from_slice(&5000u32.to_ne_bytes()); // timeout ms
+        p.extend_from_slice(&1u32.to_ne_bytes()); // seat
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(70, 1, &p)).unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+
+        // Inhibido -> no emite idled aunque pase el tiempo
+        state.update_idle_notifications(&server_sock, 6000, true).unwrap();
+        assert!(!state.idle_notifications.get(&72).unwrap().1);
+
+        // Sin inhibición -> emite idled (opcode 0)
+        state.update_idle_notifications(&server_sock, 6000, false).unwrap();
+        assert!(state.idle_notifications.get(&72).unwrap().1);
+        let mut buf = [0u8; 64];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!((ev.object_id, ev.opcode), (72, 0));
+
+        // Actividad -> emite resumed (opcode 1)
+        state.update_idle_notifications(&server_sock, 0, false).unwrap();
+        assert!(!state.idle_notifications.get(&72).unwrap().1);
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let ev = WaylandMessage::parse(&buf[..n]).unwrap();
+        assert_eq!((ev.object_id, ev.opcode), (72, 1));
     }
 }

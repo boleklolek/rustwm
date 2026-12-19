@@ -44,6 +44,9 @@ pub enum DragMode {
 
 /// Devuelve el rectángulo completo (marco SSD incluido) de una ventana.
 pub fn window_frame_rect(win: &Window, screen_w: i32, screen_h: i32) -> DirtyRect {
+    if win.state == WindowState::Fullscreen {
+        return DirtyRect::full(screen_w.max(0) as u32, screen_h.max(0) as u32);
+    }
     let (wx, wy, cw, ch) = if win.state == WindowState::Maximized {
         maximized_window_rect(screen_w, screen_h)
     } else {

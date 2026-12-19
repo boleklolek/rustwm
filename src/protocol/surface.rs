@@ -15,6 +15,7 @@ pub struct Surface {
     pub pending_buffer: Option<Option<u32>>,
     pub attached_buffer: Option<u32>,
     pub pending_frame_callbacks: Vec<u32>,
+    pub viewport_dst: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Default)]
@@ -40,6 +41,16 @@ impl SurfaceStore {
     pub fn add_frame_callback(&mut self, surface_id: u32, callback_id: u32) {
         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
             surface.pending_frame_callbacks.push(callback_id);
+        }
+    }
+
+    pub fn set_viewport_destination(&mut self, surface_id: u32, width: i32, height: i32) {
+        if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+            if width > 0 && height > 0 {
+                surface.viewport_dst = Some((width, height));
+            } else {
+                surface.viewport_dst = None;
+            }
         }
     }
 
