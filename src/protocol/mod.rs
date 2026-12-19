@@ -149,6 +149,7 @@ pub struct ClientState {
     pub cursor_shape: Option<u32>,
     pub screencopy_versions: HashMap<u32, u32>,
     pub xdg_output_versions: HashMap<u32, u32>,
+    pub output_map: HashMap<u32, usize>,
     pub screencopy_regions: HashMap<u32, (i32, i32, i32, i32)>,
     pub pending_screencopy: Vec<(u32, u32, (i32, i32, i32, i32))>,
     pub data_device_ids: Vec<u32>,
@@ -189,6 +190,7 @@ impl ClientState {
             cursor_shape: None,
             screencopy_versions: HashMap::new(),
             xdg_output_versions: HashMap::new(),
+            output_map: HashMap::new(),
             screencopy_regions: HashMap::new(),
             pending_screencopy: Vec::new(),
             data_device_ids: Vec::new(),
@@ -231,7 +233,7 @@ impl ClientState {
         };
 
         match kind {
-            ObjectKind::Display => self.handle_display(stream, msg),
+            ObjectKind::Display => self.handle_display(stream, msg, wm),
             ObjectKind::Registry => self.handle_registry(stream, msg, wm),
             ObjectKind::Compositor => self.handle_compositor(msg),
             ObjectKind::Subcompositor => self.handle_subcompositor(msg),
@@ -358,7 +360,12 @@ impl ClientState {
         }
     }
 
-    fn handle_display(&mut self, stream: &UnixStream, msg: &WaylandMessage) -> io::Result<()> {
+    fn handle_display(
+        &mut self,
+        stream: &UnixStream,
+        msg: &WaylandMessage,
+        wm: &WindowManager,
+    ) -> io::Result<()> {
         match msg.opcode {
             WL_DISPLAY_SYNC_OPCODE if msg.payload.len() >= 4 => {
                 let callback_id = read_u32(&msg.payload, 0)?;
@@ -373,7 +380,10 @@ impl ClientState {
                 announce_global(stream, new_registry_id, 2, "wl_shm", 1)?;
                 announce_global(stream, new_registry_id, 3, "xdg_wm_base", 2)?;
                 announce_global(stream, new_registry_id, 4, "wl_seat", 5)?;
-                announce_global(stream, new_registry_id, 5, "wl_output", 4)?;
+                for idx in 0..wm.outputs.len().max(1) {
+                    let gname = if idx == 0 { 5 } else { 100 + idx as u32 };
+                    announce_global(stream, new_registry_id, gname, "wl_output", 4)?;
+                }
                 announce_global(stream, new_registry_id, 6, "wl_data_device_manager", 3)?;
                 announce_global(
                     stream,
@@ -444,7 +454,7 @@ impl ClientState {
             return Ok(());
         }
 
-        let _name = read_u32(&msg.payload, 0)?;
+        let global_name = read_u32(&msg.payload, 0)?;
         let Some((interface, consumed)) = decode_wl_string(&msg.payload[4..]) else {
             return Ok(());
         };
@@ -490,14 +500,25 @@ impl ClientState {
                 send_seat_info(stream, new_id, "seat0", version)?;
             }
             ObjectKind::Output => {
-                let scale_int = wm.scale_factor_120.div_ceil(120).max(1) as i32;
+                let idx = if global_name == 5 {
+                    0
+                } else if global_name >= 101 {
+                    (global_name - 100) as usize
+                } else {
+                    0
+                };
+                self.output_map.insert(new_id, idx);
+                let out = wm.outputs.get(idx).cloned().unwrap_or_default();
+                let scale_int = wm.scale_factor_120.div_ceil(120).max(out.scale.max(1) as u32) as i32;
                 send_output_info(
                     stream,
                     new_id,
-                    wm.phys_w,
-                    wm.phys_h,
-                    60_000,
-                    "HEADLESS-1",
+                    out.x,
+                    out.y,
+                    out.width,
+                    out.height,
+                    out.refresh_mhz,
+                    &out.name,
                     scale_int,
                     version,
                 )?;
@@ -2068,5 +2089,102 @@ mod tests {
             .unwrap();
         assert!(wm.window_menu.is_some());
         assert_eq!(wm.window_menu.unwrap().0, win_id);
+    }
+
+    #[test]
+    fn multi_output_registry_bind_and_maximize() {
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut state = ClientState::new(1);
+        let mut wm = WindowManager::default();
+        wm.set_outputs(vec![
+            crate::wm::OutputInfo {
+                id: 0,
+                name: "DP-1".to_string(),
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                refresh_mhz: 60_000,
+                scale: 1,
+                active_workspace: 0,
+            },
+            crate::wm::OutputInfo {
+                id: 1,
+                name: "HDMI-A-1".to_string(),
+                x: 1280,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale: 1,
+                active_workspace: 0,
+            },
+        ]);
+        assert_eq!((wm.screen_w, wm.screen_h), (3200, 1080));
+
+        // get_registry(2)
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(
+                    WL_DISPLAY_ID,
+                    WL_DISPLAY_GET_REGISTRY_OPCODE,
+                    &2u32.to_ne_bytes(),
+                ))
+                .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        state.objects.insert(2, ObjectKind::Registry);
+
+        let mut buf = [0u8; 2048];
+        let (n, _) = recv_msg(&client_sock, &mut buf).unwrap();
+        let mut off = 0;
+        let mut output_globals = Vec::new();
+        while off < n {
+            let ev = WaylandMessage::parse(&buf[off..n]).unwrap();
+            off += ev.size;
+            if ev.object_id == 2 && ev.opcode == 0 {
+                let gname = u32::from_ne_bytes(ev.payload[0..4].try_into().unwrap());
+                if let Some((iface, _)) = decode_wl_string(&ev.payload[4..])
+                    && iface == "wl_output"
+                {
+                    output_globals.push(gname);
+                }
+            }
+        }
+        assert_eq!(output_globals, vec![5, 101]);
+
+        // Bind second output (name=101, new_id=55)
+        let mut bind_p = Vec::new();
+        bind_p.extend_from_slice(&101u32.to_ne_bytes());
+        bind_p.extend_from_slice(&encode_wl_string("wl_output"));
+        bind_p.extend_from_slice(&4u32.to_ne_bytes());
+        bind_p.extend_from_slice(&55u32.to_ne_bytes());
+        state
+            .handle_message(
+                &server_sock,
+                &WaylandMessage::parse(&WaylandMessage::serialize(2, WL_REGISTRY_BIND_OPCODE, &bind_p))
+                    .unwrap(),
+                &mut wm,
+            )
+            .unwrap();
+        assert_eq!(state.output_map.get(&55), Some(&1));
+
+        // Window placed on second monitor maximizes to second monitor's bounds
+        state.objects.insert(20, ObjectKind::Surface);
+        state.surfaces.create_surface(20);
+        state.objects.insert(21, ObjectKind::XdgSurface);
+        state.xdg.register_xdg_surface(21, 20);
+        state.objects.insert(22, ObjectKind::XdgToplevel);
+        state.xdg.attach_toplevel(21, 22);
+        let win_id = wm.create_window(1, 20, 21, 22);
+        wm.windows.iter_mut().find(|w| w.id == win_id).unwrap().x = 1400;
+        wm.set_state_by_toplevel(1, 22, WindowState::Maximized);
+        let w = wm.windows.iter().find(|w| w.id == win_id).unwrap();
+        assert!(w.x >= 1280);
+        let cfgs = wm.drain_configures();
+        assert!(!cfgs.is_empty());
+        assert!(cfgs[0].3 <= 1920 && cfgs[0].3 > 1280);
     }
 }

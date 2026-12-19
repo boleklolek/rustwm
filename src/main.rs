@@ -36,7 +36,63 @@ use protocol::seat::{
 use protocol::xdg::{send_toplevel_close, send_toplevel_configure, send_toplevel_configure_states};
 use script_bridge::{NoopScriptRuntime, RustrixRuntime, ScriptRuntime, WmEvent, dispatch_events};
 use wire::{WaylandMessage, recv_msg, send_msg};
-use wm::{ClickEffect, HitTarget, SnapSide, WindowManager, WmAction};
+use wm::{ClickEffect, HitTarget, OutputInfo, SnapSide, WindowManager, WmAction};
+
+fn parse_outputs_spec(spec: &str) -> Vec<OutputInfo> {
+    let trimmed = spec.trim();
+    if let Ok(count) = trimmed.parse::<usize>()
+        && count >= 1
+    {
+        return (0..count.min(8))
+            .map(|i| OutputInfo {
+                id: i as u32,
+                name: format!("HEADLESS-{}", i + 1),
+                x: (i as i32) * 1024,
+                y: 0,
+                width: 1024,
+                height: 768,
+                refresh_mhz: 60_000,
+                scale: 1,
+                active_workspace: 0,
+            })
+            .collect();
+    }
+    let mut out = Vec::new();
+    let mut next_x = 0i32;
+    for (idx, part) in trimmed.split(',').enumerate() {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let mut plus_parts = p.split('+');
+        let wh = plus_parts.next().unwrap_or("");
+        let (w, h) = wh
+            .split_once('x')
+            .and_then(|(ws, hs)| Some((ws.parse::<i32>().ok()?, hs.parse::<i32>().ok()?)))
+            .unwrap_or((1024, 768));
+        let x = plus_parts
+            .next()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(next_x);
+        let y = plus_parts
+            .next()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        out.push(OutputInfo {
+            id: idx as u32,
+            name: format!("HEADLESS-{}", idx + 1),
+            x,
+            y,
+            width: w.max(320),
+            height: h.max(240),
+            refresh_mhz: 60_000,
+            scale: 1,
+            active_workspace: 0,
+        });
+        next_x = x + w.max(320);
+    }
+    out
+}
 
 fn spawn_wayland_app(cmd: &str, socket_name: &str) {
     let candidates: &[&str] = match cmd {
@@ -209,6 +265,16 @@ fn main() -> io::Result<()> {
         })
         .or_else(|| env::var("RUSTWM_SCALE").ok().and_then(|v| v.parse::<f32>().ok()));
 
+    let cli_outputs = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--outputs=").map(str::to_string))
+        .or_else(|| {
+            args.windows(2)
+                .find(|w| w[0] == "--outputs")
+                .map(|w| w[1].clone())
+        })
+        .or_else(|| env::var("RUSTWM_OUTPUTS").ok().filter(|s| !s.is_empty()));
+
     let explicit_socket = args
         .windows(2)
         .find(|w| w[0] == "--socket")
@@ -302,7 +368,41 @@ fn main() -> io::Result<()> {
     if let Some(scale) = cli_scale {
         wm.set_scale_factor(scale);
     }
-    wm.set_screen_size(fb_w as i32, fb_h as i32);
+    if let Some(ref spec) = cli_outputs {
+        let outs = parse_outputs_spec(spec);
+        if !outs.is_empty() {
+            wm.set_outputs(outs);
+        } else {
+            wm.set_screen_size(fb_w as i32, fb_h as i32);
+        }
+    } else if let Some(ref drm) = drm_output
+        && !drm.heads.is_empty()
+    {
+        let outs = drm
+            .heads
+            .iter()
+            .enumerate()
+            .map(|(i, h)| OutputInfo {
+                id: i as u32,
+                name: h.name.clone(),
+                x: h.x,
+                y: h.y,
+                width: h.width,
+                height: h.height,
+                refresh_mhz: h.refresh_mhz,
+                scale: 1,
+                active_workspace: 0,
+            })
+            .collect();
+        wm.set_outputs(outs);
+    } else {
+        wm.set_screen_size(fb_w as i32, fb_h as i32);
+    }
+    let (fb_w, fb_h) = if use_drm {
+        (fb_w, fb_h)
+    } else {
+        (wm.phys_w as u32, wm.phys_h as u32)
+    };
     let mut script_runtime: Box<dyn ScriptRuntime> = if let Some(ref script) = explicit_script {
         let mut rt = RustrixRuntime::load(&rustrix_lib_path)?;
         rt.eval_file(script)?;

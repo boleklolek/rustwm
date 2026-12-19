@@ -291,10 +291,39 @@ impl DrmDumbBuffer {
 }
 
 /// Salida DRM/KMS con doble buffering (`XRGB8888`) para TTY bare-metal.
+fn connector_type_name(connector_type: u32) -> &'static str {
+    match connector_type {
+        1 => "VGA",
+        2 => "DVI-I",
+        3 => "DVI-D",
+        4 => "DVI-A",
+        10 => "DP",
+        11 => "HDMI-A",
+        12 => "HDMI-B",
+        14 => "eDP",
+        15 => "DSI",
+        _ => "DRM",
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct DrmConnectorHead {
+    pub connector_id: u32,
+    pub crtc_id: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: i32,
+}
+
 pub struct DrmOutput {
     file: File,
     crtc_id: u32,
     connector_id: u32,
+    pub heads: Vec<DrmConnectorHead>,
     buffers: [DrmDumbBuffer; 2],
     cursor_buf: Option<DrmDumbBuffer>,
     hw_cursor: bool,
@@ -362,9 +391,10 @@ impl DrmOutput {
         res.crtc_id_ptr = crtcs.as_mut_ptr() as u64;
         drm_ioctl(fd, drm_iowr::<DrmModeCardRes>(0xA0), &mut res)?;
 
-        let mut chosen_connector = None;
-        let mut chosen_mode = DrmModeModeInfo::default();
-        let mut chosen_encoder_id = 0u32;
+        let mut heads = Vec::new();
+        let mut used_crtcs = Vec::new();
+        let mut next_x = 0i32;
+        let mut primary_mode = None;
 
         for &conn_id in &connectors {
             let mut conn = DrmModeGetConnector {
@@ -380,35 +410,68 @@ impl DrmOutput {
                 conn.count_encoders = 0;
                 drm_ioctl(fd, drm_iowr::<DrmModeGetConnector>(0xA7), &mut conn)?;
 
-                chosen_connector = Some(conn_id);
-                chosen_mode = modes[0];
-                chosen_encoder_id = conn.encoder_id;
-                break;
+                let mode = modes[0];
+                let mut enc_crtc = 0u32;
+                let mut possible_mask = 0u32;
+                if conn.encoder_id != 0 {
+                    let mut enc = DrmModeGetEncoder {
+                        encoder_id: conn.encoder_id,
+                        ..Default::default()
+                    };
+                    if drm_ioctl(fd, drm_iowr::<DrmModeGetEncoder>(0xA6), &mut enc).is_ok() {
+                        enc_crtc = enc.crtc_id;
+                        possible_mask = enc.possible_crtcs;
+                    }
+                }
+                let picked_crtc = if enc_crtc != 0 && !used_crtcs.contains(&enc_crtc) {
+                    Some(enc_crtc)
+                } else {
+                    crtcs
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, cid)| {
+                            !used_crtcs.contains(cid)
+                                && (possible_mask == 0 || (possible_mask & (1 << idx)) != 0)
+                        })
+                        .map(|(_, &cid)| cid)
+                };
+                let Some(head_crtc) = picked_crtc else {
+                    continue;
+                };
+                used_crtcs.push(head_crtc);
+
+                let w = mode.hdisplay as i32;
+                let h = mode.vdisplay as i32;
+                let refresh = if mode.vrefresh > 0 {
+                    (mode.vrefresh as i32) * 1000
+                } else {
+                    60_000
+                };
+                let name = format!(
+                    "{}-{}",
+                    connector_type_name(conn.connector_type),
+                    conn.connector_type_id.max(1)
+                );
+                if primary_mode.is_none() {
+                    primary_mode = Some((conn_id, head_crtc, mode));
+                }
+                heads.push(DrmConnectorHead {
+                    connector_id: conn_id,
+                    crtc_id: head_crtc,
+                    name,
+                    x: next_x,
+                    y: 0,
+                    width: w,
+                    height: h,
+                    refresh_mhz: refresh,
+                });
+                next_x += w;
             }
         }
 
-        let connector_id = chosen_connector.ok_or_else(|| {
+        let (connector_id, crtc_id, chosen_mode) = primary_mode.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no hay conectores DRM conectados")
         })?;
-
-        let crtc_id = if chosen_encoder_id != 0 {
-            let mut enc = DrmModeGetEncoder {
-                encoder_id: chosen_encoder_id,
-                ..Default::default()
-            };
-            drm_ioctl(fd, drm_iowr::<DrmModeGetEncoder>(0xA6), &mut enc)?;
-            if enc.crtc_id != 0 {
-                enc.crtc_id
-            } else {
-                *crtcs.first().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "no hay CRTC disponible")
-                })?
-            }
-        } else {
-            *crtcs
-                .first()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no hay CRTC disponible"))?
-        };
 
         let width = chosen_mode.hdisplay as u32;
         let height = chosen_mode.vdisplay as u32;
@@ -434,6 +497,7 @@ impl DrmOutput {
             file,
             crtc_id,
             connector_id,
+            heads,
             buffers: [buf0, buf1],
             cursor_buf,
             hw_cursor,

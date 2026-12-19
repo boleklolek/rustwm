@@ -240,10 +240,17 @@ impl ClientState {
                         let xdg_output_id = read_u32(&msg.payload, 0)?;
                         let output_id = read_u32(&msg.payload, 4)?;
                         self.objects.insert(xdg_output_id, ObjectKind::XdgOutput);
+                        let out_idx = self.output_map.get(&output_id).copied().unwrap_or(0);
+                        let out = wm.outputs.get(out_idx).cloned().unwrap_or_default();
+                        let s = wm.scale_factor_120.max(120) as i32;
+                        let lx = (out.x * 120) / s;
+                        let ly = (out.y * 120) / s;
+                        let lw = ((out.width * 120 + s / 2) / s).max(1);
+                        let lh = ((out.height * 120 + s / 2) / s).max(1);
 
                         let mut pos = Vec::with_capacity(8);
-                        pos.extend_from_slice(&0i32.to_ne_bytes());
-                        pos.extend_from_slice(&0i32.to_ne_bytes());
+                        pos.extend_from_slice(&lx.to_ne_bytes());
+                        pos.extend_from_slice(&ly.to_ne_bytes());
                         send_msg(
                             stream,
                             &WaylandMessage::serialize(xdg_output_id, 0, &pos),
@@ -251,8 +258,8 @@ impl ClientState {
                         )?;
 
                         let mut size = Vec::with_capacity(8);
-                        size.extend_from_slice(&wm.screen_w.max(1).to_ne_bytes());
-                        size.extend_from_slice(&wm.screen_h.max(1).to_ne_bytes());
+                        size.extend_from_slice(&lw.to_ne_bytes());
+                        size.extend_from_slice(&lh.to_ne_bytes());
                         send_msg(
                             stream,
                             &WaylandMessage::serialize(xdg_output_id, 1, &size),
@@ -265,7 +272,7 @@ impl ClientState {
                                 &WaylandMessage::serialize(
                                     xdg_output_id,
                                     3,
-                                    &encode_wl_string("HEADLESS-1"),
+                                    &encode_wl_string(&out.name),
                                 ),
                                 &[],
                             )?;

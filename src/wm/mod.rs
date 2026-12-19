@@ -26,6 +26,37 @@ pub enum SnapSide {
     Right,
 }
 
+/// Descriptor lógico/físico de una salida de vídeo (`wl_output`).
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct OutputInfo {
+    pub id: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: i32,
+    pub scale: i32,
+    pub active_workspace: usize,
+}
+
+impl Default for OutputInfo {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: "HEADLESS-1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 768,
+            refresh_mhz: 60_000,
+            scale: 1,
+            active_workspace: 0,
+        }
+    }
+}
+
 /// Estado de visualización de una ventana gestionada.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowState {
@@ -117,6 +148,8 @@ pub struct WindowManager {
     pub phys_w: i32,
     pub phys_h: i32,
     pub scale_factor_120: u32,
+    pub outputs: Vec<OutputInfo>,
+    pub active_output: usize,
     next_window_id: u32,
 }
 
@@ -140,6 +173,8 @@ impl Default for WindowManager {
             phys_w: 1024,
             phys_h: 768,
             scale_factor_120: 120,
+            outputs: vec![OutputInfo::default()],
+            active_output: 0,
             next_window_id: 1,
         }
     }
@@ -149,7 +184,60 @@ impl WindowManager {
     pub fn set_screen_size(&mut self, width: i32, height: i32) {
         self.phys_w = width.max(320);
         self.phys_h = height.max(240);
+        if self.outputs.len() <= 1 {
+            if let Some(first) = self.outputs.first_mut() {
+                first.width = self.phys_w;
+                first.height = self.phys_h;
+            }
+        }
         self.recompute_logical_size();
+    }
+
+    /// Configura múltiples monitores/salidas y recalcula el área total del escritorio.
+    pub fn set_outputs(&mut self, outputs: Vec<OutputInfo>) {
+        if outputs.is_empty() {
+            return;
+        }
+        let max_x = outputs
+            .iter()
+            .map(|o| o.x + o.width.max(320))
+            .max()
+            .unwrap_or(1024);
+        let max_y = outputs
+            .iter()
+            .map(|o| o.y + o.height.max(240))
+            .max()
+            .unwrap_or(768);
+        self.outputs = outputs;
+        self.active_output = self.active_output.min(self.outputs.len() - 1);
+        self.phys_w = max_x.max(320);
+        self.phys_h = max_y.max(240);
+        self.recompute_logical_size();
+    }
+
+    /// Devuelve el índice de la salida que contiene las coordenadas lógicas `(lx, ly)`.
+    pub fn output_at(&self, lx: i32, ly: i32) -> usize {
+        let px = self.scale_to_phys(lx);
+        let py = self.scale_to_phys(ly);
+        self.outputs
+            .iter()
+            .position(|o| px >= o.x && px < o.x + o.width && py >= o.y && py < o.y + o.height)
+            .unwrap_or(0)
+    }
+
+    /// Rectángulo lógico `(x, y, w, h)` de la salida donde se encuentra el punto `(lx, ly)`.
+    pub fn output_logical_rect_at(&self, lx: i32, ly: i32) -> (i32, i32, i32, i32) {
+        let idx = self.output_at(lx, ly);
+        if let Some(o) = self.outputs.get(idx) {
+            let s = self.scale_factor_120.max(120) as i32;
+            let x = (o.x * 120) / s;
+            let y = (o.y * 120) / s;
+            let w = ((o.width * 120 + s / 2) / s).max(320);
+            let h = ((o.height * 120 + s / 2) / s).max(240);
+            (x, y, w, h)
+        } else {
+            (0, 0, self.screen_w, self.screen_h)
+        }
     }
 
     pub fn set_scale_factor(&mut self, scale: f32) {
@@ -188,16 +276,25 @@ impl WindowManager {
         let Some(fid) = self.focused_window else {
             return;
         };
-        let (mx, my, mw, mh) = maximized_window_rect(self.screen_w, self.screen_h);
+        let Some((cx, cy)) = self
+            .windows
+            .iter()
+            .find(|w| w.id == fid)
+            .map(|w| (w.x + w.width as i32 / 2, w.y + w.height as i32 / 2))
+        else {
+            return;
+        };
+        let (ox, oy, ow, oh) = self.output_logical_rect_at(cx, cy);
+        let (mx, my, mw, mh) = maximized_window_rect(ow, oh);
         let half_w = ((mw - BORDER_WIDTH * 2) / 2).max(160);
         let target_x = match side {
-            SnapSide::Left => mx,
-            SnapSide::Right => mx + mw - half_w,
+            SnapSide::Left => ox + mx,
+            SnapSide::Right => ox + mx + mw - half_w,
         };
         if let Some(win) = self.windows.iter_mut().find(|w| w.id == fid) {
             win.state = WindowState::Normal;
             win.x = target_x;
-            win.y = my;
+            win.y = oy + my;
             win.width = half_w as u32;
             win.height = mh as u32;
             self.pending_configures.push((
@@ -414,8 +511,15 @@ impl WindowManager {
     }
 
     pub fn set_state_by_toplevel(&mut self, client_id: u64, toplevel_id: u32, state: WindowState) {
-        let screen_w = self.screen_w;
-        let screen_h = self.screen_h;
+        let target_rect = self
+            .windows
+            .iter()
+            .find(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+            .map(|w| {
+                self.output_logical_rect_at(w.x + w.width as i32 / 2, w.y + w.height as i32 / 2)
+            })
+            .unwrap_or((0, 0, self.screen_w, self.screen_h));
+        let (ox, oy, ow, oh) = target_rect;
         if let Some(win) = self
             .windows
             .iter_mut()
@@ -423,9 +527,15 @@ impl WindowManager {
         {
             win.state = state;
             let (cw, ch, maximized, fullscreen) = match state {
-                WindowState::Fullscreen => (screen_w, screen_h, false, true),
+                WindowState::Fullscreen => {
+                    win.x = ox;
+                    win.y = oy;
+                    (ow, oh, false, true)
+                }
                 WindowState::Maximized => {
-                    let (_, _, w, h) = maximized_window_rect(screen_w, screen_h);
+                    let (mx, my, w, h) = maximized_window_rect(ow, oh);
+                    win.x = ox + mx;
+                    win.y = oy + my;
                     (w, h, true, false)
                 }
                 WindowState::Normal => (win.width as i32, win.height as i32, false, false),

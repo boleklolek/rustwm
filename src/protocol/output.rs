@@ -21,6 +21,8 @@ const WL_OUTPUT_MODE_PREFERRED: u32 = 2;
 pub fn send_output_info(
     stream: &UnixStream,
     output_id: u32,
+    x: i32,
+    y: i32,
     width: i32,
     height: i32,
     refresh_mhz: i32,
@@ -29,8 +31,8 @@ pub fn send_output_info(
     version: u32,
 ) -> io::Result<()> {
     let mut geom = Vec::new();
-    geom.extend_from_slice(&0i32.to_ne_bytes()); // x
-    geom.extend_from_slice(&0i32.to_ne_bytes()); // y
+    geom.extend_from_slice(&x.to_ne_bytes()); // x
+    geom.extend_from_slice(&y.to_ne_bytes()); // y
     geom.extend_from_slice(&340i32.to_ne_bytes()); // physical_width (mm)
     geom.extend_from_slice(&255i32.to_ne_bytes()); // physical_height (mm)
     geom.extend_from_slice(&0i32.to_ne_bytes()); // subpixel: unknown

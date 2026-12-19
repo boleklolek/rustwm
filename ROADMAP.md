@@ -36,7 +36,7 @@ Este documento detalla los hitos completados, el trabajo en curso y las metas fu
 ## Fase 4 — Ecosistema y Multi-Monitor (Mediano Plazo)
 
 - [ ] **XWayland bajo demanda:** Lanzamiento lazy de `Xwayland` y gestor básico de ventanas X11 para compatibilidad con apps legacy (Steam, Wine, etc.).
-- [ ] **Multi-monitor (`wl_output` múltiple):** Detección y gestión de múltiples conectores/CRTC en `src/backend/drm.rs`, workspaces por salida y arrastre entre monitores.
+- [x] **Multi-monitor (`wl_output` múltiple):** Detección y gestión de múltiples conectores/CRTC en `src/backend/drm.rs`, workspaces por salida y arrastre entre monitores.
 - [x] **Escalado HiDPI en renderizado:** Aplicar el factor `wp_fractional_scale_v1` y `wp_viewporter` en la proyección de texturas GPU/CPU y en la UI del panel.
 
 ## Fase 5 — Pulido y Rendimiento Avanzado (Largo Plazo)
